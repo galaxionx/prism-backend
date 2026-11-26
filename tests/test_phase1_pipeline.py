@@ -21,6 +21,7 @@ from pipeline import (
     alert_fusion,
     alert_lead_category,
     build_features,
+    live_ingest_noaa,
     live_ingest_sdo,
     predict_flare_cnn,
     predict_kp_tcn,
@@ -59,6 +60,48 @@ class TestBuildFeatures(unittest.TestCase):
             self.assertAlmostEqual(out.loc[1, "flow_speed"], 410.0, places=4)
             # Row 3 p_dyn = 1.6726e-6 * 10 * 500^2 = 4.1815
             self.assertAlmostEqual(out.loc[3, "p_dyn"], 1.6726e-6 * 10.0 * 250000.0, places=5)
+
+    def test_prefers_active_spacecraft_and_filters_imap_ace_noise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw_csv = tmp_dir / "sw.csv"
+            out_csv = tmp_dir / "omni.csv"
+
+            # Same hour contains active SOLAR1 row alongside noisy inactive IMAP/ACE rows
+            df = pd.DataFrame({
+                "time": [
+                    "2026-11-26 15:00:00+00:00",
+                    "2026-11-26 15:00:02+00:00",
+                    "2026-11-26 15:01:00+00:00",
+                ],
+                "active_plasma": [True, False, False],
+                "speed": [315.0, np.nan, 340.0],
+                "density": [1.25, np.nan, 9.2],
+                "active_mag": [True, False, False],
+                "bt": [4.1, 5.1, 5.8],
+                "bz_gse": [0.65, -2.5, -3.5],
+                "bz_gsm": [-0.1, -3.0, -4.0],
+                "by_gsm": [2.8, 1.0, 0.5],
+            })
+            df.to_csv(raw_csv, index=False)
+
+            out = build_features.build_features(raw_path=raw_csv, out_path=out_csv)
+            self.assertAlmostEqual(out.loc[0, "flow_speed"], 315.0, places=4)
+            self.assertAlmostEqual(out.loc[0, "proton_density"], 1.25, places=4)
+            self.assertAlmostEqual(out.loc[0, "bz_gse"], 0.65, places=4)
+
+        # Verify ingest deduplication prefers active=True & overall_quality==0
+        plasma = pd.DataFrame({
+            "time": pd.to_datetime(["2026-11-26 15:00:00+00:00", "2026-11-26 15:00:00+00:00"]),
+            "source": ["IMAP", "SOLAR1"],
+            "active": [False, True],
+            "overall_quality": [1, 0],
+            "density": [9.2, 1.25],
+        })
+        selected = live_ingest_noaa.select_primary_stream(plasma, "overall_quality")
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected.iloc[0]["source"], "SOLAR1")
+        self.assertAlmostEqual(float(selected.iloc[0]["density"]), 1.25, places=4)
 
 
 class TestTCNSlidingWindow(unittest.TestCase):

@@ -60,6 +60,30 @@ def fetch_table(url, time_col, retries=3, delay=2):
             time.sleep(delay)
 
 
+def select_primary_stream(df: pd.DataFrame, quality_col: str) -> pd.DataFrame:
+    """Keeps one best-quality row per timestamp, preferring NOAA active spacecraft."""
+    if df.empty or "time" not in df.columns:
+        return df
+
+    work = df.copy()
+    if "active" in work.columns:
+        work["_active_rank"] = (
+            work["active"].astype(str).str.strip().str.lower().isin({"true", "1", "yes"})
+        ).astype(int)
+    else:
+        work["_active_rank"] = 1
+
+    if quality_col in work.columns:
+        q = pd.to_numeric(work[quality_col], errors="coerce").fillna(999)
+        work["_qual_rank"] = (q == 0).astype(int)
+    else:
+        work["_qual_rank"] = 0
+
+    work = work.sort_values(["time", "_active_rank", "_qual_rank"], kind="mergesort")
+    work = work.drop_duplicates(subset=["time"], keep="last")
+    return work.drop(columns=["_active_rank", "_qual_rank"])
+
+
 def main():
     print("📡 Fetching live 1-minute telemetry...")
     plasma = fetch_table(PLASMA_URL, "time_tag")
@@ -82,6 +106,9 @@ def main():
 
     if "kp" in kp.columns:
         kp["kp"] = pd.to_numeric(kp["kp"], errors="coerce")
+
+    plasma = select_primary_stream(plasma, "overall_quality")
+    mag = select_primary_stream(mag, "overall_quality")
 
     new_solarwind = pd.merge(
         plasma,

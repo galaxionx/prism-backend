@@ -53,6 +53,40 @@ class TestPhase2Endpoints(unittest.TestCase):
                     "fused_alerts": [],
                 })
 
+    def test_kp_comparison_excludes_far_future_predicted_bins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            raw = Path(tmp) / "raw"
+            raw.mkdir()
+
+            pd.DataFrame({
+                "time": ["2026-11-26 12:00:00+00:00", "2026-11-26 15:00:00+00:00"],
+                "kp_pred": [0.7, 0.8],
+            }).to_csv(d / "kp_predictions_lead3h.csv", index=False)
+            pd.DataFrame({
+                "time": ["2026-11-26 12:00:00+00:00", "2026-11-26 15:00:00+00:00"],
+                "kp_pred": [0.9, 1.0],
+            }).to_csv(d / "kp_predictions_lead6h.csv", index=False)
+            pd.DataFrame({
+                "time_tag": [
+                    "2026-11-26T09:00:00",
+                    "2026-11-26T12:00:00",
+                    "2026-11-26T15:00:00",
+                    "2026-11-26T21:00:00",
+                    "2026-11-27T03:00:00",
+                ],
+                "kp": [1.0, 1.33, 2.0, 3.0, 5.0],
+                "observed": ["observed", "observed", "estimated", "estimated", "predicted"],
+            }).to_csv(raw / "live_kp_observed.csv", index=False)
+
+            with patch.object(api, "DATA_DIR", d), patch.object(api, "RAW_DIR", raw):
+                comp = api.get_kp_comparison()
+
+            returned_times = [row["time_iso"] for row in comp["noaa_kp"]]
+            self.assertEqual(len(returned_times), 3)
+            self.assertNotIn("2026-11-27 03:00:00+00:00", returned_times)
+            self.assertNotIn("2026-11-26 09:00:00+00:00", returned_times)
+
     def test_nan_and_empty_csv_resilience_across_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)

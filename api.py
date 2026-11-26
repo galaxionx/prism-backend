@@ -193,7 +193,7 @@ def get_forecast():
 
 @app.get("/api/kp/comparison")
 def get_kp_comparison():
-    """Returns multi-hour PRISM +3h/+6h TCN predictions alongside NOAA observed/forecast Kp."""
+    """Returns multi-hour PRISM +3h/+6h TCN predictions alongside aligned NOAA Kp bins."""
     def load_pred_series(filename: str) -> list[dict]:
         path = DATA_DIR / filename
         if not path.exists():
@@ -202,18 +202,40 @@ def get_kp_comparison():
         if df.empty or "time" not in df.columns or "kp_pred" not in df.columns:
             return []
         sub = df.tail(48).copy()
-        sub["time_iso"] = pd.to_datetime(sub["time"], utc=True, errors="coerce").astype(str)
+        parsed_time = pd.to_datetime(sub["time"], utc=True, errors="coerce")
+        sub = sub[parsed_time.notna()].copy()
+        sub["time_iso"] = parsed_time[parsed_time.notna()].astype(str)
         sub["kp_pred"] = pd.to_numeric(sub["kp_pred"], errors="coerce").round(2)
         return _clean_records(sub[["time_iso", "kp_pred"]])
+
+    prism_3h = load_pred_series("kp_predictions_lead3h.csv")
+    prism_6h = load_pred_series("kp_predictions_lead6h.csv")
+
+    issue_times = pd.to_datetime(
+        [p["time_iso"] for p in (prism_3h + prism_6h) if p.get("time_iso")],
+        utc=True,
+        errors="coerce",
+    ).dropna()
 
     noaa_rows: list[dict] = []
     noaa_path = RAW_DIR / "live_kp_observed.csv"
     if noaa_path.exists():
         df_noaa = pd.read_csv(noaa_path)
         if not df_noaa.empty and "kp" in df_noaa.columns:
-            sub = df_noaa.tail(48).copy()
-            time_src = "time" if "time" in sub.columns else "time_tag"
-            sub["time_iso"] = pd.to_datetime(sub[time_src], utc=True, errors="coerce").astype(str)
+            time_src = "time" if "time" in df_noaa.columns else "time_tag"
+            parsed = pd.to_datetime(df_noaa[time_src], utc=True, errors="coerce")
+            sub = df_noaa[parsed.notna()].copy()
+            sub["_ts"] = parsed[parsed.notna()]
+            sub = sub.sort_values("_ts").drop_duplicates(subset=["_ts"], keep="last")
+
+            if len(issue_times) > 0:
+                min_ts = issue_times.min()
+                max_ts = issue_times.max() + pd.Timedelta(hours=6)
+                sub = sub[(sub["_ts"] >= min_ts) & (sub["_ts"] <= max_ts)]
+            else:
+                sub = sub.tail(48)
+
+            sub["time_iso"] = sub["_ts"].astype(str)
             sub["kp"] = pd.to_numeric(sub["kp"], errors="coerce").round(2)
             cols = [c for c in ["time_iso", "kp", "observed", "noaa_scale"] if c in sub.columns]
             noaa_rows = _clean_records(sub[cols])
@@ -233,8 +255,8 @@ def get_kp_comparison():
             fused_rows = _clean_records(sub[cols])
 
     return {
-        "prism_3h": load_pred_series("kp_predictions_lead3h.csv"),
-        "prism_6h": load_pred_series("kp_predictions_lead6h.csv"),
+        "prism_3h": prism_3h,
+        "prism_6h": prism_6h,
         "noaa_kp": noaa_rows,
         "fused_alerts": fused_rows,
     }

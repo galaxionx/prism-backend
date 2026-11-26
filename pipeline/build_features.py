@@ -24,23 +24,58 @@ FINAL_COLS = [
 ]
 
 
+def _is_active_mask(series: pd.Series) -> pd.Series:
+    return series.astype(str).str.strip().str.lower().isin({"true", "1", "yes"})
+
+
+def _resample_preferring_active(
+    indexed_df: pd.DataFrame,
+    value_cols: list[str],
+    active_col: str | None,
+) -> pd.DataFrame:
+    """Resamples 1h bins preferring active-spacecraft rows whenever available in that hour."""
+    cols = [c for c in value_cols if c in indexed_df.columns]
+    if not cols:
+        return pd.DataFrame(index=indexed_df.resample("1h").mean(numeric_only=True).index)
+
+    numeric = indexed_df[cols].apply(pd.to_numeric, errors="coerce")
+    all_hourly = numeric.resample("1h").mean()
+
+    if active_col and active_col in indexed_df.columns:
+        mask = _is_active_mask(indexed_df[active_col])
+        if mask.any():
+            active_hourly = numeric.loc[mask].resample("1h").mean().reindex(all_hourly.index)
+            return active_hourly.combine_first(all_hourly)
+
+    return all_hourly
+
+
 def build_features(raw_path: Path = RAW, out_path: Path = OUT) -> pd.DataFrame:
     """Resamples 1-min NOAA RTSW telemetry to 1-hour bins matching OMNI TCN inputs."""
     print("⚙️ Building physical features for deep learning sequence...")
-    df = pd.read_csv(raw_path)
+    raw_df = pd.read_csv(raw_path)
 
-    if "time" in df.columns:
-        df["time"] = pd.to_datetime(df["time"], utc=True)
-    elif "time_tag_plasma" in df.columns:
-        df["time"] = pd.to_datetime(df["time_tag_plasma"], utc=True)
+    if "time" in raw_df.columns:
+        raw_df["time"] = pd.to_datetime(raw_df["time"], utc=True)
+    elif "time_tag_plasma" in raw_df.columns:
+        raw_df["time"] = pd.to_datetime(raw_df["time_tag_plasma"], utc=True)
     else:
         raise ValueError("Missing timestamp column in live solarwind input")
 
-    df = df.drop(columns=["time_tag_plasma", "time_tag_mag", "time_tag"], errors="ignore")
-    df = df.dropna(subset=["time"]).set_index("time").sort_index()
+    raw_df = raw_df.drop(columns=["time_tag_plasma", "time_tag_mag", "time_tag"], errors="ignore")
+    raw_df = raw_df.dropna(subset=["time"]).set_index("time").sort_index()
 
-    # Resample to 1-Hour bins for the TCN
-    df = df.resample("1h").mean(numeric_only=True).reset_index()
+    plasma_hourly = _resample_preferring_active(
+        raw_df,
+        ["speed", "flow_speed", "density", "proton_density", "temperature"],
+        "active_plasma" if "active_plasma" in raw_df.columns else None,
+    )
+    mag_hourly = _resample_preferring_active(
+        raw_df,
+        ["bt", "bz_gse", "bz_gsm", "by_gsm", "bx_gse", "by_gse", "bx_gsm"],
+        "active_mag" if "active_mag" in raw_df.columns else None,
+    )
+    df = plasma_hourly.join(mag_hourly, how="outer").reset_index()
 
     if df.empty or df["time"].dt.year.min() < 2000:
         raise RuntimeError("❌ Historical or empty timestamps detected in LIVE pipeline. Aborting.")
