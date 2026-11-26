@@ -1,7 +1,9 @@
 import asyncio
+import base64
 from collections import deque
 from contextlib import asynccontextmanager
 import hmac
+import io
 import ipaddress
 import json
 import math
@@ -14,10 +16,12 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from PIL import Image
 
 
 def _is_production() -> bool:
@@ -56,8 +60,63 @@ def _parse_allowed_hosts() -> list[str]:
     return hosts
 
 
-def _start_background_sync_now(enforce_cooldown: bool = False) -> str:
+def _is_api_only() -> bool:
+    return os.getenv("PRISM_API_ONLY", "false").strip().lower() == "true"
+
+
+def _dispatch_github_ml_worker() -> None:
+    """Fires a non-blocking GitHub Actions repository_dispatch when configured in API-only mode."""
+    repo = os.getenv("PRISM_GH_REPO", "").strip()
+    token = os.getenv("PRISM_GH_DISPATCH_TOKEN", "").strip()
+    if not repo or not token:
+        return
+
+    def _post():
+        try:
+            requests.post(
+                f"https://api.github.com/repos/{repo}/dispatches",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "prism-space-weather-api",
+                },
+                json={"event_type": "prism-sync"},
+                timeout=10,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_post, daemon=True).start()
+
+
+def _restore_state_bundle_if_missing() -> None:
+    """Restores cached ML state from PRISM_STATE_BUNDLE_URL on cold start when outputs are missing."""
+    bundle_url = os.getenv("PRISM_STATE_BUNDLE_URL", "").strip()
+    if not bundle_url or (DATA_DIR / ".pipeline_complete").exists():
+        return
+    if not bundle_url.startswith("https://"):
+        return
+
+    def _restore():
+        try:
+            r = requests.get(bundle_url, timeout=20)
+            if r.status_code == 200:
+                payload = r.json()
+                if isinstance(payload, dict) and isinstance(payload.get("files"), dict):
+                    _apply_published_bundle(payload["files"])
+        except Exception:
+            pass
+
+    threading.Thread(target=_restore, daemon=True).start()
+
+
+def _start_background_sync_now(
+    enforce_cooldown: bool = False,
+    fast_only: bool = False,
+) -> str:
     global _is_syncing, _last_sync_started_epoch
+    use_fast = fast_only or _is_api_only()
+    total_steps = PIPELINE_FAST_STEPS if use_fast else PIPELINE_TOTAL_STEPS
     cooldown = max(0, int(os.getenv("PRISM_SYNC_COOLDOWN_SEC", "60")))
     with _sync_lock:
         if _is_syncing:
@@ -77,11 +136,15 @@ def _start_background_sync_now(enforce_cooldown: bool = False) -> str:
             "running": True,
             "status": "running",
             "step": 0,
-            "total_steps": PIPELINE_TOTAL_STEPS,
+            "total_steps": total_steps,
             "current_step": "starting",
             "error": None,
         })
-        threading.Thread(target=_run_pipeline_bg, daemon=True).start()
+        threading.Thread(
+            target=_run_pipeline_bg,
+            kwargs={"fast_only": use_fast},
+            daemon=True,
+        ).start()
     return "started"
 
 
@@ -95,6 +158,7 @@ async def _periodic_sync_loop(interval_sec: int, stop_event: asyncio.Event):
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    _restore_state_bundle_if_missing()
     auto_startup = os.getenv("PRISM_AUTO_SYNC_ON_STARTUP", "false").strip().lower() == "true"
     interval_sec = max(0, int(os.getenv("PRISM_AUTO_SYNC_INTERVAL_SEC", "0")))
     if auto_startup and not (DATA_DIR / ".pipeline_complete").exists():
@@ -147,7 +211,97 @@ SDO_LAYERS = {
 }
 
 PIPELINE_TOTAL_STEPS = 10
+PIPELINE_FAST_STEPS = 4
 LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+MAX_PUBLISH_FILES = 25
+MAX_PUBLISH_FILE_BYTES = 5 * 1024 * 1024
+
+PROCESSED_PUBLISH_FILES = {
+    "omni_features_live.csv",
+    "kp_predictions_lead3h.csv",
+    "kp_predictions_lead6h.csv",
+    "kp_storm_alerts_3h.csv",
+    "kp_storm_alerts_6h.csv",
+    "kp_storm_events_3h.csv",
+    "kp_storm_events_6h.csv",
+    "kp_storm_events_lead_3h.csv",
+    "kp_storm_events_lead_6h.csv",
+    "kp_storm_alerts_operational_3h.csv",
+    "kp_storm_alerts_operational_6h.csv",
+    "kp_storm_alerts_fused.csv",
+    "solar_flare_forecast.csv",
+    "solar_flare_details.json",
+}
+RAW_PUBLISH_FILES = {"live_solarwind.csv", "live_kp_observed.csv"}
+SDO_PUBLISH_FILES = {"latest_aia_193.jpg", "latest_hmi_mag.jpg", "latest_physics_rgb.png"}
+
+
+def _resolve_publish_target(name: str) -> Path:
+    if not isinstance(name, str) or "/" in name or "\\" in name or ".." in name:
+        raise HTTPException(status_code=400, detail="Invalid artifact filename.")
+    if name in PROCESSED_PUBLISH_FILES:
+        return (DATA_DIR / name).resolve(), DATA_DIR.resolve()
+    if name in RAW_PUBLISH_FILES:
+        return (RAW_DIR / name).resolve(), RAW_DIR.resolve()
+    if name in SDO_PUBLISH_FILES:
+        return (SDO_DIR / name).resolve(), SDO_DIR.resolve()
+    raise HTTPException(status_code=400, detail=f"Disallowed artifact filename: {name}")
+
+
+def _apply_published_bundle(files_map: dict[str, Any]) -> list[str]:
+    if not isinstance(files_map, dict) or not files_map:
+        raise HTTPException(status_code=400, detail="Publish bundle must provide a non-empty 'files' map.")
+    if len(files_map) > MAX_PUBLISH_FILES:
+        raise HTTPException(status_code=400, detail="Publish bundle exceeds maximum file count.")
+
+    staged: list[tuple[Path, bytes]] = []
+    for name, b64_payload in files_map.items():
+        if not isinstance(b64_payload, str):
+            raise HTTPException(status_code=400, detail=f"Invalid payload encoding for {name}.")
+        target, root = _resolve_publish_target(name)
+        if not target.is_relative_to(root):
+            raise HTTPException(status_code=400, detail="Invalid artifact path.")
+        try:
+            raw_bytes = base64.b64decode(b64_payload.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 payload for {name}.") from exc
+        if len(raw_bytes) > MAX_PUBLISH_FILE_BYTES:
+            raise HTTPException(status_code=400, detail=f"Artifact {name} exceeds size cap.")
+        if name.endswith(".json"):
+            try:
+                json.loads(raw_bytes.decode("utf-8"))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON payload for {name}.") from exc
+        if name in SDO_PUBLISH_FILES:
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as im:
+                    im.verify()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid image payload for {name}.") from exc
+        staged.append((target, raw_bytes))
+
+    written: list[str] = []
+    for target, raw_bytes in staged:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp")
+        tmp.write_bytes(raw_bytes)
+        tmp.replace(target)
+        written.append(target.name)
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    flag = DATA_DIR / ".pipeline_complete"
+    flag.write_text("ok", encoding="utf-8")
+    with _sync_lock:
+        _sync_state.update({
+            "running": False,
+            "status": "ready",
+            "step": PIPELINE_TOTAL_STEPS,
+            "total_steps": PIPELINE_TOTAL_STEPS,
+            "current_step": "worker-published",
+            "error": None,
+            "last_completed_at": datetime.now(timezone.utc).isoformat(),
+        })
+    return written
 
 
 def _is_loopback_ip(client_ip: str) -> bool:
@@ -212,7 +366,7 @@ def _check_rate_limit(
     return True, 0
 
 
-def _authorize_sync(request: Request | None) -> None:
+def _authorize_sync(request: Request | None, require_configured_token: bool = False) -> None:
     """Enforces PRISM_SYNC_TOKEN in production/remote calls, allowing loopback in local dev."""
     configured = os.getenv("PRISM_SYNC_TOKEN", "").strip()
     provided = ""
@@ -235,10 +389,10 @@ def _authorize_sync(request: Request | None) -> None:
             )
         return
 
-    if _is_production():
+    if require_configured_token or _is_production():
         raise HTTPException(
             status_code=403,
-            detail="Pipeline sync is disabled until PRISM_SYNC_TOKEN is configured.",
+            detail="Endpoint disabled until PRISM_SYNC_TOKEN is configured.",
         )
 
     if not _is_loopback_ip(client_ip):
@@ -253,7 +407,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
     path = request.url.path
     if request.method != "OPTIONS":
         client_ip = _extract_client_ip(request)
-        if path == "/api/sync" and request.method == "POST":
+        if path in ("/api/sync", "/api/ingest-fast") and request.method == "POST":
             limit = int(os.getenv("PRISM_SYNC_RATE_LIMIT_PER_MIN", "6"))
             allowed, retry = _check_rate_limit("sync", client_ip, limit, 60.0)
         else:
@@ -352,9 +506,14 @@ def get_health():
     with _sync_lock:
         sync_snapshot = dict(_sync_state)
 
+    api_only = _is_api_only()
+    models_ok = all(models_present.values())
+    healthy = (complete_flag.exists() or models_ok) if api_only else models_ok
+
     return {
-        "status": "ok" if all(models_present.values()) else "degraded",
+        "status": "ok" if healthy else "degraded",
         "version": app.version,
+        "runtime_mode": "api-only" if api_only else "full-keras",
         "sync_protected": bool(os.getenv("PRISM_SYNC_TOKEN", "").strip() or _is_production()),
         "models_present": models_present,
         "feeds": {
@@ -598,15 +757,18 @@ def _on_pipeline_progress(step: int, total: int, step_name: str, step_status: st
         })
 
 
-def _run_pipeline_bg():
+def _run_pipeline_bg(fast_only: bool = False):
     global _is_syncing
     try:
         import run_live_pipeline
 
-        flag = DATA_DIR / ".pipeline_complete"
-        if flag.exists():
-            flag.unlink()
-        run_live_pipeline.run_pipeline(progress_callback=_on_pipeline_progress)
+        if fast_only:
+            run_live_pipeline.run_fast_ingest(progress_callback=_on_pipeline_progress)
+        else:
+            flag = DATA_DIR / ".pipeline_complete"
+            if flag.exists():
+                flag.unlink()
+            run_live_pipeline.run_pipeline(progress_callback=_on_pipeline_progress)
         with _sync_lock:
             _sync_state.update({
                 "running": False,
@@ -631,7 +793,31 @@ def _run_pipeline_bg():
 @app.post("/api/sync")
 def trigger_sync(request: Request = None):
     _authorize_sync(request)
-    return {"status": _start_background_sync_now(enforce_cooldown=True)}
+    status = _start_background_sync_now(enforce_cooldown=True)
+    if _is_api_only() and status == "started":
+        _dispatch_github_ml_worker()
+    return {"status": status}
+
+
+@app.post("/api/ingest-fast")
+def trigger_fast_ingest(request: Request = None):
+    """Lightweight TensorFlow-free ingestion refresh for 2-minute external cron triggers."""
+    _authorize_sync(request)
+    return {"status": _start_background_sync_now(enforce_cooldown=True, fast_only=True), "mode": "fast-ingest"}
+
+
+@app.post("/api/internal/publish")
+async def publish_worker_bundle(request: Request):
+    """Receives precomputed ML artifacts from the 7 GB GitHub Actions worker."""
+    _authorize_sync(request, require_configured_token=True)
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="JSON body must be an object.")
+    written = _apply_published_bundle(payload.get("files"))
+    return {"status": "published", "files_written": written}
 
 
 @app.get("/api/sync/stream")

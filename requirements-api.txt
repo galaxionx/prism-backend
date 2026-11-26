@@ -1,0 +1,10 @@
+# Ultra-lean production API dependencies for Render Free (512 MB RAM)
+# Zero TensorFlow or scikit-learn so server RAM stays ~95-130 MB while 7 GB GitHub Actions
+# handles heavy .keras / .pkl neural inference and publishes outputs via /api/internal/publish.
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+numpy==2.2.6
+pandas>=2.0,<3.0
+requests>=2.31,<3.0
+pillow>=10.0,<13.0
+pyyaml>=6.0,<7.0

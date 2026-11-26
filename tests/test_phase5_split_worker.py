@@ -1,0 +1,220 @@
+"""Phase 5 Split-Worker API & Zero-TensorFlow Render Runtime Tests."""
+
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi import HTTPException
+import pandas as pd
+from PIL import Image
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+import api
+from pipeline import predict_flare_cnn
+from scripts import publish_bundle
+
+
+def _run_coro(coro):
+    """Steps a single-await coroutine to completion without Proactor socketpair()."""
+    try:
+        while True:
+            coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+
+
+def _png_b64() -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=(255, 140, 20)).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _fake_json_request(
+    *,
+    client_host: str = "198.51.100.10",
+    headers: dict[str, str] | None = None,
+    body: dict | None = None,
+):
+    hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+
+    async def _json():
+        return body
+
+    return SimpleNamespace(
+        url=SimpleNamespace(path="/api/internal/publish", scheme="https"),
+        method="POST",
+        client=SimpleNamespace(host=client_host),
+        headers=hdrs,
+        json=_json,
+    )
+
+
+class TestSplitWorkerArchitecture(unittest.TestCase):
+    def setUp(self):
+        with api._rate_lock:
+            api._rate_buckets.clear()
+        with api._sync_lock:
+            api._is_syncing = False
+            api._last_sync_started_epoch = 0.0
+
+    def test_api_only_runtime_never_imports_tensorflow_or_sklearn(self):
+        code = (
+            "import sys; "
+            "import api, run_live_pipeline; "
+            "from pipeline import live_ingest_noaa, build_features, live_ingest_sdo, predict_flare_cnn; "
+            "assert 'tensorflow' not in sys.modules, 'tensorflow imported!'; "
+            "assert 'sklearn' not in sys.modules, 'sklearn imported!'"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(BASE_DIR),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_publish_endpoint_auth_validation_and_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data" / "processed"
+            raw_dir = root / "data" / "raw"
+            sdo_dir = raw_dir / "sdo"
+
+            with patch.object(api, "DATA_DIR", data_dir), \
+                 patch.object(api, "RAW_DIR", raw_dir), \
+                 patch.object(api, "SDO_DIR", sdo_dir):
+
+                # 1. Fail closed when PRISM_SYNC_TOKEN is unset (even in dev)
+                with patch.dict(os.environ, {"PRISM_ENV": "development", "PRISM_SYNC_TOKEN": ""}, clear=False):
+                    with self.assertRaises(HTTPException) as ctx:
+                        _run_coro(api.publish_worker_bundle(_fake_json_request(body={"files": {}})))
+                    self.assertEqual(ctx.exception.status_code, 403)
+
+                # 2. Reject invalid token & path traversal / disallowed filenames
+                with patch.dict(os.environ, {"PRISM_ENV": "production", "PRISM_SYNC_TOKEN": "worker-secret"}, clear=False):
+                    with self.assertRaises(HTTPException) as ctx:
+                        _run_coro(
+                            api.publish_worker_bundle(
+                                _fake_json_request(headers={"X-API-Key": "wrong"}, body={"files": {}})
+                            )
+                        )
+                    self.assertEqual(ctx.exception.status_code, 401)
+
+                    with self.assertRaises(HTTPException) as ctx:
+                        _run_coro(
+                            api.publish_worker_bundle(
+                                _fake_json_request(
+                                    headers={"X-API-Key": "worker-secret"},
+                                    body={"files": {"../api.py": base64.b64encode(b"hack").decode("ascii")}},
+                                )
+                            )
+                        )
+                    self.assertEqual(ctx.exception.status_code, 400)
+
+                    # 3. Reject corrupted PNG payload
+                    with self.assertRaises(HTTPException) as ctx:
+                        _run_coro(
+                            api.publish_worker_bundle(
+                                _fake_json_request(
+                                    headers={"X-API-Key": "worker-secret"},
+                                    body={"files": {"latest_physics_rgb.png": base64.b64encode(b"not-a-png").decode("ascii")}},
+                                )
+                            )
+                        )
+                    self.assertEqual(ctx.exception.status_code, 400)
+
+                    # 4. Valid bundle publishes atomically and turns /api/health green in api-only mode
+                    files_payload = {
+                        "kp_predictions_lead3h.csv": base64.b64encode(
+                            b"time,kp_pred\n2026-11-26T20:00:00+00:00,2.3\n"
+                        ).decode("ascii"),
+                        "kp_predictions_lead6h.csv": base64.b64encode(
+                            b"time,kp_pred\n2026-11-26T20:00:00+00:00,2.7\n"
+                        ).decode("ascii"),
+                        "solar_flare_details.json": base64.b64encode(
+                            json.dumps({"flare_probability": 0.18, "risk_level": "QUIET"}).encode("utf-8")
+                        ).decode("ascii"),
+                        "latest_physics_rgb.png": _png_b64(),
+                    }
+                    res = _run_coro(
+                        api.publish_worker_bundle(
+                            _fake_json_request(
+                                headers={"X-API-Key": "worker-secret"},
+                                body={"files": files_payload},
+                            )
+                        )
+                    )
+                    self.assertEqual(res["status"], "published")
+                    self.assertEqual(sorted(res["files_written"]), sorted(files_payload.keys()))
+
+                    with patch.dict(os.environ, {"PRISM_API_ONLY": "true"}, clear=False):
+                        health = api.get_health()
+                        self.assertEqual(health["status"], "ok")
+                        self.assertEqual(health["runtime_mode"], "api-only")
+
+                    collected = publish_bundle.collect_bundle_files(base_dir=root)
+                    self.assertEqual(sorted(collected.keys()), sorted(files_payload.keys()))
+
+    def test_fast_ingest_and_cached_goes_calibration_work_without_tensorflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_csv = root / "solar_flare_forecast.csv"
+            details_json = root / "solar_flare_details.json"
+
+            cached_details = {
+                "timestamp": "2026-11-26T18:00:00+00:00",
+                "cnn_vision_probability": 0.2,
+                "physics": {
+                    "euv_p99": 0.72,
+                    "euv_p995": 0.78,
+                    "euv_bright_area": 0.02,
+                    "bz_sum_log": 9.8,
+                    "bz_p995": 0.65,
+                    "bz_strong_area": 0.01,
+                    "pil_sum_log": 7.5,
+                    "pil_max": 0.85,
+                    "pil_p998": 0.45,
+                    "pil_strong_area": 0.005,
+                },
+            }
+            details_json.write_text(json.dumps(cached_details), encoding="utf-8")
+
+            now = pd.Timestamp.now(tz="UTC")
+            flares = pd.DataFrame({
+                "beginTime": [now - pd.Timedelta(hours=2)],
+                "classType": ["M5.0"],
+                "is_x": [0],
+                "score": [1.7],
+            })
+
+            with patch.object(predict_flare_cnn, "OUTPUT_FILE", out_csv), \
+                 patch.object(predict_flare_cnn, "DETAILS_FILE", details_json), \
+                 patch.object(predict_flare_cnn, "fetch_live_goes_flares", return_value=(flares, "OK")):
+                ok = predict_flare_cnn.refresh_goes_calibration_from_cache()
+                self.assertTrue(ok)
+                self.assertTrue(out_csv.exists())
+                df = pd.read_csv(out_csv)
+                self.assertEqual(int(df["mx_flares_24h"].iloc[0]), 1)
+
+        with patch.dict(os.environ, {"PRISM_ENV": "development", "PRISM_SYNC_TOKEN": "", "PRISM_SYNC_COOLDOWN_SEC": "60"}, clear=False):
+            with patch.object(api.threading, "Thread") as fake_thread:
+                req = _fake_json_request(client_host="127.0.0.1")
+                res = api.trigger_fast_ingest(req)
+                self.assertEqual(res, {"status": "started", "mode": "fast-ingest"})
+                fake_thread.return_value.start.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

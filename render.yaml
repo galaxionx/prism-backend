@@ -4,10 +4,13 @@ services:
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
+    dockerCommand: ""
     healthCheckPath: /api/health
     envVars:
       - key: PRISM_ENV
         value: production
+      - key: PRISM_API_ONLY
+        value: "true"
       - key: PRISM_ENABLE_DOCS
         value: "false"
       - key: PRISM_TRUST_PROXY
@@ -19,4 +22,10 @@ services:
       - key: PRISM_SYNC_TOKEN
         generateValue: true
       - key: PRISM_ALLOWED_ORIGINS
+        sync: false
+      - key: PRISM_STATE_BUNDLE_URL
+        sync: false
+      - key: PRISM_GH_REPO
+        sync: false
+      - key: PRISM_GH_DISPATCH_TOKEN
         sync: false

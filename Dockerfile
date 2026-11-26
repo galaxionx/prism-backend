@@ -1,5 +1,7 @@
 FROM python:3.11-slim
 
+ARG REQUIREMENTS_FILE=requirements-api.txt
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -10,10 +12,10 @@ WORKDIR /app
 # Create unprivileged runtime user
 RUN useradd --create-home --shell /bin/bash prism
 
-COPY requirements-docker.txt ./
-RUN pip install --upgrade pip && pip install -r requirements-docker.txt
+COPY requirements-api.txt requirements-docker.txt ./
+RUN pip install --upgrade pip && pip install -r "${REQUIREMENTS_FILE}"
 
-# Copy backend code and verified original Keras/sklearn artifacts (~33 MB)
+# Copy backend code and verified metadata/models
 COPY api.py config.py run_live_pipeline.py ./
 COPY pipeline ./pipeline
 COPY models/artifact_checksums.json models/omni_scaler.pkl models/sdo_flare_meta_v2_5.json ./models/

@@ -3,7 +3,6 @@ import warnings
 from pathlib import Path
 import numpy as np
 import pandas as pd
-import tensorflow as tf
 from pipeline.model_loader import verify_artifact_sha256
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -43,6 +42,8 @@ def load_artifacts(models_dir: Path = MODELS_DIR) -> dict:
         warnings.simplefilter("ignore", category=UserWarning)
         with open(scaler_path, "rb") as f:
             scaler = pickle.load(f)
+
+    import tensorflow as tf
 
     model_3h = tf.keras.models.load_model(model_3h_path, compile=False)
     model_6h = tf.keras.models.load_model(model_6h_path, compile=False)

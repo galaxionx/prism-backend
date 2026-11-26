@@ -12,7 +12,6 @@ import numpy as np
 import pandas as pd
 import requests
 from PIL import Image, ImageFilter
-import tensorflow as tf
 from pipeline.model_loader import verify_artifact_sha256
 
 # ============================
@@ -54,6 +53,8 @@ def load_flare_artifacts():
         if not CNN_MODEL_PATH.exists():
             raise FileNotFoundError(f"❌ Missing CNN model: {CNN_MODEL_PATH}")
         verify_artifact_sha256(CNN_MODEL_PATH)
+        import tensorflow as tf
+
         _CACHED_CNN = tf.keras.models.load_model(CNN_MODEL_PATH, compile=False)
     return _CACHED_CNN, _CACHED_META
 
@@ -189,33 +190,29 @@ def classify_flare_risk(prob: float, high_threshold: float) -> str:
     return "QUIET (Nominal Background)"
 
 
-def main():
-    print("👁️ Running SDO v2.5 Hybrid Calibrated Solar Flare Engine...")
+def _load_meta_only() -> dict:
+    """Loads and caches v2.5 flare logistic calibration JSON without importing TensorFlow."""
+    global _CACHED_META
+    if _CACHED_META is None:
+        if not META_JSON_PATH.exists():
+            raise FileNotFoundError(f"❌ Missing v2.5 meta-learner JSON: {META_JSON_PATH}")
+        verify_artifact_sha256(META_JSON_PATH)
+        with open(META_JSON_PATH, "r", encoding="utf-8") as f:
+            _CACHED_META = json.load(f)
+    return _CACHED_META
 
-    if not AIA_IMG_PATH.exists() or not HMI_IMG_PATH.exists():
-        print("⚠️ Warning: Live SDO images missing. Run live_ingest_sdo.py first.")
-        return
 
-    cnn_model, meta = load_flare_artifacts()
-
-    # 1. Build 3-channel physics tensor and save diagnostic PNG atomically
-    rgb_arr = build_physics_rgb(AIA_IMG_PATH, HMI_IMG_PATH)
-    tmp_png = PHYSICS_RGB_PATH.with_suffix(".png.tmp")
-    Image.fromarray(rgb_arr).save(tmp_png, format="PNG")
-    tmp_png.replace(PHYSICS_RGB_PATH)
-
-    # 2. Run MobileNetV2 vision backbone
-    input_tensor = np.expand_dims(rgb_arr.astype(np.float32) / 255.0, axis=0)
-    cnn_prob = float(cnn_model.predict(input_tensor, verbose=0)[0][0])
+def _compute_calibrated_flare_payload(
+    cnn_prob: float,
+    f_phys: dict,
+    now_utc: pd.Timestamp,
+    meta: dict,
+) -> tuple[dict, dict, str, float]:
+    """Evaluates GOES 7-day flare persistence and the zero-TF NumPy v2.5 meta-learner."""
     cnn_logit = prob_to_logit(cnn_prob)
-
-    # 3. Extract macro-physics + live NOAA GOES flare persistence
-    now_utc = pd.Timestamp.now(tz="UTC")
     goes_df, goes_status = fetch_live_goes_flares()
-    f_phys = extract_physics_features(rgb_arr)
     f_pers = extract_persistence_features(now_utc, goes_df)
 
-    # 4. Run calibrated v2.5 meta-learner (pure NumPy, zero sklearn pickle)
     feat_map = {"cnn_logit": cnn_logit, **f_phys, **f_pers}
     x = np.array([feat_map[col] for col in meta["feature_order"]], dtype=np.float64)
     mean = np.array(meta["scaler_mean"], dtype=np.float64)
@@ -229,27 +226,19 @@ def main():
     high_th = float(meta.get("optimal_calibrated_threshold", 0.55))
     risk_level = classify_flare_risk(cal_prob, high_th)
 
-    print(
-        f"☀️ SOLAR FLARE (v2.5) | Calibrated Risk: {cal_prob:.2%} (CNN-only: {cnn_prob:.2%}) "
-        f"| GOES 24h/72h M/X: {int(f_pers['mx_cnt_24h'])}/{int(f_pers['mx_cnt_72h'])} "
-        f"| STATUS: {risk_level}"
-    )
-
-    # 5. Export operational CSV and rich details JSON atomically
-    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame({
-        "timestamp": [now_utc.isoformat()],
-        "flare_probability": [round(cal_prob, 4)],
-        "cnn_vision_probability": [round(cnn_prob, 4)],
-        "risk_level": [risk_level],
-        "high_threshold": [round(high_th, 3)],
-        "mx_flares_24h": [int(f_pers["mx_cnt_24h"])],
-        "mx_flares_72h": [int(f_pers["mx_cnt_72h"])],
-        "bz_p995": [round(f_phys["bz_p995"], 4)],
-        "pil_shear_max": [round(f_phys["pil_max"], 4)],
-        "goes_feed_status": [goes_status],
-        "model_version": [meta.get("version", "v2.5-hybrid-calibrated")],
-    }).to_csv(OUTPUT_FILE, index=False)
+    row_dict = {
+        "timestamp": now_utc.isoformat(),
+        "flare_probability": round(cal_prob, 4),
+        "cnn_vision_probability": round(cnn_prob, 4),
+        "risk_level": risk_level,
+        "high_threshold": round(high_th, 3),
+        "mx_flares_24h": int(f_pers["mx_cnt_24h"]),
+        "mx_flares_72h": int(f_pers["mx_cnt_72h"]),
+        "bz_p995": round(float(f_phys.get("bz_p995", 0.0)), 4),
+        "pil_shear_max": round(float(f_phys.get("pil_max", 0.0)), 4),
+        "goes_feed_status": goes_status,
+        "model_version": meta.get("version", "v2.5-hybrid-calibrated"),
+    }
 
     contributions = {
         col: round(float(val), 4)
@@ -279,10 +268,86 @@ def main():
         "contributions": contributions,
         "recent_events": recent_events,
     }
+    return row_dict, details_payload, risk_level, cal_prob
+
+
+def _write_flare_outputs(row_dict: dict, details_payload: dict):
+    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp_csv = OUTPUT_FILE.with_suffix(".csv.tmp")
+    pd.DataFrame([row_dict]).to_csv(tmp_csv, index=False)
+    tmp_csv.replace(OUTPUT_FILE)
+
     tmp_json = DETAILS_FILE.with_suffix(".json.tmp")
     tmp_json.write_text(json.dumps(details_payload, indent=2), encoding="utf-8")
     tmp_json.replace(DETAILS_FILE)
 
+
+def refresh_goes_calibration_from_cache() -> bool:
+    """Refreshes GOES M/X persistence & calibrated flare risk using cached CNN logits (zero TF)."""
+    if not DETAILS_FILE.exists():
+        return False
+    try:
+        cached = json.loads(DETAILS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+
+    f_phys = cached.get("physics")
+    cnn_prob = cached.get("cnn_vision_probability")
+    if not isinstance(f_phys, dict) or cnn_prob is None:
+        return False
+
+    meta = _load_meta_only()
+    required_phys = [c for c in meta["feature_order"] if c in f_phys or c not in ("cnn_logit", "mx_cnt_24h", "mx_cnt_72h", "x_cnt_72h", "decay_recency", "max_score_24h")]
+    if any(col not in f_phys for col in required_phys):
+        return False
+
+    now_utc = pd.Timestamp.now(tz="UTC")
+    row_dict, details_payload, _, _ = _compute_calibrated_flare_payload(
+        float(cnn_prob),
+        f_phys,
+        now_utc,
+        meta,
+    )
+    _write_flare_outputs(row_dict, details_payload)
+    return True
+
+
+def main():
+    print("👁️ Running SDO v2.5 Hybrid Calibrated Solar Flare Engine...")
+
+    if not AIA_IMG_PATH.exists() or not HMI_IMG_PATH.exists():
+        print("⚠️ Warning: Live SDO images missing. Run live_ingest_sdo.py first.")
+        return
+
+    cnn_model, meta = load_flare_artifacts()
+
+    # 1. Build 3-channel physics tensor and save diagnostic PNG atomically
+    rgb_arr = build_physics_rgb(AIA_IMG_PATH, HMI_IMG_PATH)
+    tmp_png = PHYSICS_RGB_PATH.with_suffix(".png.tmp")
+    Image.fromarray(rgb_arr).save(tmp_png, format="PNG")
+    tmp_png.replace(PHYSICS_RGB_PATH)
+
+    # 2. Run MobileNetV2 vision backbone
+    input_tensor = np.expand_dims(rgb_arr.astype(np.float32) / 255.0, axis=0)
+    cnn_prob = float(cnn_model.predict(input_tensor, verbose=0)[0][0])
+
+    # 3. Extract macro-physics + live NOAA GOES flare persistence
+    now_utc = pd.Timestamp.now(tz="UTC")
+    f_phys = extract_physics_features(rgb_arr)
+    row_dict, details_payload, risk_level, cal_prob = _compute_calibrated_flare_payload(
+        cnn_prob,
+        f_phys,
+        now_utc,
+        meta,
+    )
+
+    print(
+        f"☀️ SOLAR FLARE (v2.5) | Calibrated Risk: {cal_prob:.2%} (CNN-only: {cnn_prob:.2%}) "
+        f"| GOES 24h/72h M/X: {row_dict['mx_flares_24h']}/{row_dict['mx_flares_72h']} "
+        f"| STATUS: {risk_level}"
+    )
+
+    _write_flare_outputs(row_dict, details_payload)
     print(f"✅ Flare forecast saved to: {OUTPUT_FILE.name}")
 
 
