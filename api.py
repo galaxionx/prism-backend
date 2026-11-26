@@ -1,6 +1,7 @@
 import asyncio
 from collections import deque
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -30,7 +31,7 @@ def _parse_csv_env(name: str, default: str) -> list[str]:
 def _parse_allowed_origins() -> list[str]:
     origins = _parse_csv_env(
         "PRISM_ALLOWED_ORIGINS",
-        "http://localhost:3000,http://127.0.0.1:3000",
+        "http://localhost:3000,http://127.0.0.1:3000,http://[::1]:3000",
     )
     # Never permit wildcard '*' CORS across operational API endpoints
     return [o for o in origins if o != "*"]
@@ -79,6 +80,18 @@ SDO_LAYERS = {
 
 PIPELINE_TOTAL_STEPS = 10
 LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _is_loopback_ip(client_ip: str) -> bool:
+    if client_ip in LOOPBACK_CLIENTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return ip.is_loopback
 
 _sync_lock = threading.Lock()
 _rate_lock = threading.Lock()
@@ -160,7 +173,7 @@ def _authorize_sync(request: Request | None) -> None:
             detail="Pipeline sync is disabled until PRISM_SYNC_TOKEN is configured.",
         )
 
-    if client_ip not in LOOPBACK_CLIENTS:
+    if not _is_loopback_ip(client_ip):
         raise HTTPException(
             status_code=403,
             detail="Remote pipeline sync requires PRISM_SYNC_TOKEN.",

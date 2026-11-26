@@ -55,6 +55,7 @@ class TestSecurityControls(unittest.TestCase):
             os.environ.pop("PRISM_ALLOWED_ORIGINS", None)
             defaults = api._parse_allowed_origins()
             self.assertIn("http://localhost:3000", defaults)
+            self.assertIn("http://[::1]:3000", defaults)
             self.assertNotIn("*", defaults)
 
     def test_sync_authorization_modes(self):
@@ -86,9 +87,10 @@ class TestSecurityControls(unittest.TestCase):
                 )
             )
 
-        # 3. Dev mode without token allows loopback only, blocks remote
+        # 3. Dev mode without token allows loopback (including IPv4-mapped IPv6) only, blocks remote
         with patch.dict(os.environ, {"PRISM_ENV": "development", "PRISM_SYNC_TOKEN": ""}, clear=False):
             api._authorize_sync(_fake_request(client_host="127.0.0.1"))
+            api._authorize_sync(_fake_request(client_host="::ffff:127.0.0.1"))
             with self.assertRaises(HTTPException) as ctx:
                 api._authorize_sync(_fake_request(client_host="198.51.100.42"))
             self.assertEqual(ctx.exception.status_code, 403)
