@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from typing import Callable, Optional
 
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
@@ -31,6 +32,7 @@ STALE_FILES = [
     "data/processed/kp_storm_alerts_operational_6h.csv",
     "data/processed/kp_storm_alerts_fused.csv",
     "data/processed/solar_flare_forecast.csv",
+    "data/processed/solar_flare_details.json",
 ]
 
 STEPS = [
@@ -54,19 +56,25 @@ def clear_stale_outputs(base_dir: Path = BASE_DIR):
             p.unlink()
 
 
-def run_pipeline(skip_ingest: bool = False):
+def run_pipeline(
+    skip_ingest: bool = False,
+    progress_callback: Optional[Callable[[int, int, str, str], None]] = None,
+):
     clear_stale_outputs()
-    steps = (
-        [
-            (name, fn)
-            for name, fn in STEPS
-            if not skip_ingest or name not in ("pipeline.live_ingest_noaa", "pipeline.live_ingest_sdo")
-        ]
-    )
+    steps = [
+        (name, fn)
+        for name, fn in STEPS
+        if not skip_ingest or name not in ("pipeline.live_ingest_noaa", "pipeline.live_ingest_sdo")
+    ]
+    total = len(steps)
 
-    for name, fn in steps:
+    for idx, (name, fn) in enumerate(steps, start=1):
         print(f"\n▶ Running {name}")
+        if progress_callback:
+            progress_callback(idx, total, name, "running")
         fn()
+        if progress_callback:
+            progress_callback(idx, total, name, "completed")
 
     done_file = BASE_DIR / "data" / "processed" / ".pipeline_complete"
     done_file.parent.mkdir(parents=True, exist_ok=True)

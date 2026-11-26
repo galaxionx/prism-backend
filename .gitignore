@@ -48,6 +48,7 @@ models/artifacts/*.joblib
 data/raw/*.csv
 data/raw/sdo/*
 data/processed/*.csv
+data/processed/*.json
 data/processed/.pipeline_complete
 .pytest_cache/
 git

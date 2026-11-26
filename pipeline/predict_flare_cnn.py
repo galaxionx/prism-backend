@@ -24,6 +24,7 @@ MODELS_DIR = BASE_DIR / "models"
 CNN_MODEL_PATH = MODELS_DIR / "sdo_flare_cnn_v2.keras"
 META_JSON_PATH = MODELS_DIR / "sdo_flare_meta_v2_5.json"
 OUTPUT_FILE = BASE_DIR / "data" / "processed" / "solar_flare_forecast.csv"
+DETAILS_FILE = BASE_DIR / "data" / "processed" / "solar_flare_details.json"
 
 AIA_IMG_PATH = SDO_DIR / "latest_aia_193.jpg"
 HMI_IMG_PATH = SDO_DIR / "latest_hmi_mag.jpg"
@@ -231,7 +232,7 @@ def main():
         f"| STATUS: {risk_level}"
     )
 
-    # 5. Export operational CSV
+    # 5. Export operational CSV and rich details JSON atomically
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame({
         "timestamp": [now_utc.isoformat()],
@@ -246,6 +247,38 @@ def main():
         "goes_feed_status": [goes_status],
         "model_version": [meta.get("version", "v2.5-hybrid-calibrated")],
     }).to_csv(OUTPUT_FILE, index=False)
+
+    contributions = {
+        col: round(float(val), 4)
+        for col, val in zip(meta["feature_order"], x_scaled * coef)
+    }
+    recent_events = []
+    if not goes_df.empty:
+        for _, ev in goes_df.tail(20).iloc[::-1].iterrows():
+            recent_events.append({
+                "begin_time": ev["beginTime"].isoformat(),
+                "class_type": str(ev["classType"]),
+                "is_x": bool(ev["is_x"]),
+                "score": round(float(ev["score"]), 3),
+            })
+
+    details_payload = {
+        "timestamp": now_utc.isoformat(),
+        "flare_probability": round(cal_prob, 4),
+        "cnn_vision_probability": round(cnn_prob, 4),
+        "risk_level": risk_level,
+        "high_threshold": round(high_th, 3),
+        "goes_feed_status": goes_status,
+        "model_version": meta.get("version", "v2.5-hybrid-calibrated"),
+        "holdout_metrics": meta.get("holdout_metrics", {}),
+        "physics": {k: round(float(v), 5) for k, v in f_phys.items()},
+        "persistence": {k: round(float(v), 4) for k, v in f_pers.items()},
+        "contributions": contributions,
+        "recent_events": recent_events,
+    }
+    tmp_json = DETAILS_FILE.with_suffix(".json.tmp")
+    tmp_json.write_text(json.dumps(details_payload, indent=2), encoding="utf-8")
+    tmp_json.replace(DETAILS_FILE)
 
     print(f"✅ Flare forecast saved to: {OUTPUT_FILE.name}")
 
