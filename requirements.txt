@@ -8,7 +8,10 @@ matplotlib>=3.7
 pyyaml>=6.0
 streamlit>=1.30
 altair>=5.0
-
 pytz
-
-
+tensorflow>=2.16
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pillow>=10.0
+pytest>=8.0
+httpx>=0.27

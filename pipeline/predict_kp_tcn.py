@@ -1,67 +1,127 @@
-import pandas as pd
-import numpy as np
-import tensorflow as tf
 import pickle
+import warnings
 from pathlib import Path
+import numpy as np
+import pandas as pd
+import tensorflow as tf
 
-# Setup paths
-BASE_DIR = Path(__file__).resolve().parents[1] # Steps up to the project root!
+BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data" / "processed"
 MODELS_DIR = BASE_DIR / "models"
 
-print("Loading industry-grade TCN space weather models...")
-# 1. Load the Scaler and Keras Models
-with open(MODELS_DIR / 'omni_scaler.pkl', 'rb') as f:
-    scaler = pickle.load(f)
+FEATURE_COLS = [
+    "flow_speed",
+    "bz_gse",
+    "p_dyn",
+    "electric_field",
+    "hour_sin",
+    "hour_cos",
+]
+SEQUENCE_LEN = 24
+MAX_OUTPUT_WINDOWS = 48
 
-model_3h = tf.keras.models.load_model(MODELS_DIR / 'tcn_kp_forecast_3h.keras', compile=False)
-model_6h = tf.keras.models.load_model(MODELS_DIR / 'tcn_kp_forecast_6h.keras', compile=False)
+_ARTIFACTS = None
 
-# 2. Load the last 24 hours of live telemetry
-# (Assuming 'omni_features_live.csv' contains your latest fetched satellite data)
-live_df = pd.read_csv(DATA_DIR / "omni_features_live.csv")
-live_df['time'] = pd.to_datetime(live_df['time'])
-live_df.set_index('time', inplace=True)
 
-# Ensure we have exactly 24 hours of data for the TCN sequence window
-df_24h = live_df.tail(24).copy()
+def load_artifacts(models_dir: Path = MODELS_DIR) -> dict:
+    """Loads and caches the OMNI scaler and +3h/+6h Keras TCN models once per process."""
+    global _ARTIFACTS
+    if _ARTIFACTS is not None and models_dir == MODELS_DIR:
+        return _ARTIFACTS
 
-if len(df_24h) == 24:
-    print("Engineering physical features for inference...")
-    
-    # 3. Apply the exact same feature engineering used in Colab
-    df_24h['electric_field'] = (df_24h['flow_speed'] * df_24h['bz_gse'] * -1.0) / 1000.0
-    df_24h['hour_sin'] = np.sin(2 * np.pi * df_24h.index.hour / 24.0)
-    df_24h['hour_cos'] = np.cos(2 * np.pi * df_24h.index.hour / 24.0)
-    
-    features = ['flow_speed', 'bz_gse', 'p_dyn', 'electric_field', 'hour_sin', 'hour_cos']
-    
-    # 4. Scale the data using the Colab scaler
-    scaled_data = scaler.transform(df_24h[features])
-    
-    # Reshape for TCN: [samples(1), timesteps(24), features(6)]
-    sequence = scaled_data.reshape((1, 24, 6))
-    
-    # 5. Execute Predictions
-    kp_3h_pred = float(model_3h.predict(sequence, verbose=0)[0][0])
-    kp_6h_pred = float(model_6h.predict(sequence, verbose=0)[0][0])
-    
-    # Hard-cap physically impossible bounds
-    kp_3h_pred = max(0.0, min(9.0, kp_3h_pred))
-    kp_6h_pred = max(0.0, min(9.0, kp_6h_pred))
-    
-    print(f"TARGET ACQUIRED | +3H Kp: {kp_3h_pred:.2f} | +6H Kp: {kp_6h_pred:.2f}")
-    
-    # 6. Save to CSVs for the FastAPI backend to read
-    # We name the column 'kp_pred' to make it easy for the API
-    pd.DataFrame({
-        "time": [df_24h.index[-1]], 
-        "kp_pred": [kp_3h_pred]
-    }).to_csv(DATA_DIR / "kp_predictions_lead3h.csv", index=False)
-    
-    pd.DataFrame({
-        "time": [df_24h.index[-1]], 
-        "kp_pred": [kp_6h_pred]
-    }).to_csv(DATA_DIR / "kp_predictions_lead6h.csv", index=False)
-else:
-    print(f"Insufficient data for TCN sequence. Need 24 rows, got {len(df_24h)}.")
+    print("Loading industry-grade TCN space weather models...")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=UserWarning)
+        with open(models_dir / "omni_scaler.pkl", "rb") as f:
+            scaler = pickle.load(f)
+
+    model_3h = tf.keras.models.load_model(
+        models_dir / "tcn_kp_forecast_3h.keras", compile=False
+    )
+    model_6h = tf.keras.models.load_model(
+        models_dir / "tcn_kp_forecast_6h.keras", compile=False
+    )
+
+    artifacts = {
+        "scaler": scaler,
+        "model_3h": model_3h,
+        "model_6h": model_6h,
+    }
+    if models_dir == MODELS_DIR:
+        _ARTIFACTS = artifacts
+    return artifacts
+
+
+def prepare_tcn_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Computes the exact 6 physical/temporal features expected by omni_scaler.pkl."""
+    work = df.copy()
+    if not isinstance(work.index, pd.DatetimeIndex):
+        work["time"] = pd.to_datetime(work["time"], utc=True)
+        work = work.set_index("time")
+    work = work.sort_index()
+
+    work["electric_field"] = (work["flow_speed"] * work["bz_gse"] * -1.0) / 1000.0
+    work["hour_sin"] = np.sin(2 * np.pi * work.index.hour / 24.0)
+    work["hour_cos"] = np.cos(2 * np.pi * work.index.hour / 24.0)
+    return work
+
+
+def predict_sliding_windows(
+    live_df: pd.DataFrame,
+    artifacts: dict,
+    max_windows: int = MAX_OUTPUT_WINDOWS,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Runs batched sliding-window TCN predictions so downstream persistence logic can operate."""
+    work = prepare_tcn_features(live_df)
+    n_rows = len(work)
+    if n_rows < SEQUENCE_LEN:
+        raise ValueError(
+            f"Insufficient data for TCN sequence. Need at least {SEQUENCE_LEN} rows, got {n_rows}."
+        )
+
+    scaled_data = artifacts["scaler"].transform(work[FEATURE_COLS])
+
+    start_end_idx = max(SEQUENCE_LEN, n_rows - max_windows + 1)
+    end_indices = range(start_end_idx, n_rows + 1)
+
+    sequences = np.stack(
+        [scaled_data[end_i - SEQUENCE_LEN : end_i] for end_i in end_indices],
+        axis=0,
+    ).astype(np.float32)
+
+    raw_3h = artifacts["model_3h"].predict(sequences, verbose=0).reshape(-1)
+    raw_6h = artifacts["model_6h"].predict(sequences, verbose=0).reshape(-1)
+
+    kp_3h = np.clip(raw_3h, 0.0, 9.0)
+    kp_6h = np.clip(raw_6h, 0.0, 9.0)
+    timestamps = [work.index[end_i - 1] for end_i in end_indices]
+
+    df_3h = pd.DataFrame({"time": timestamps, "kp_pred": kp_3h})
+    df_6h = pd.DataFrame({"time": timestamps, "kp_pred": kp_6h})
+    return df_3h, df_6h
+
+
+def main(data_dir: Path = DATA_DIR, models_dir: Path = MODELS_DIR):
+    features_path = data_dir / "omni_features_live.csv"
+    live_df = pd.read_csv(features_path)
+    if len(live_df) < SEQUENCE_LEN:
+        print(
+            f"Insufficient data for TCN sequence. Need {SEQUENCE_LEN} rows, got {len(live_df)}."
+        )
+        return
+
+    artifacts = load_artifacts(models_dir)
+    print("Engineering physical features for batched TCN inference...")
+    df_3h, df_6h = predict_sliding_windows(live_df, artifacts)
+
+    df_3h.to_csv(data_dir / "kp_predictions_lead3h.csv", index=False)
+    df_6h.to_csv(data_dir / "kp_predictions_lead6h.csv", index=False)
+
+    print(
+        f"TARGET ACQUIRED ({len(df_3h)} windows) | +3H Kp: {df_3h['kp_pred'].iloc[-1]:.2f} "
+        f"| +6H Kp: {df_6h['kp_pred'].iloc[-1]:.2f}"
+    )
+
+
+if __name__ == "__main__":
+    main()

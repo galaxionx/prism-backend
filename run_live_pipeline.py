@@ -1,57 +1,78 @@
-import subprocess
 import sys
 from pathlib import Path
 
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from pipeline import (
+    live_ingest_noaa,
+    build_features,
+    predict_kp_tcn,
+    predict_storm_alerts,
+    alert_event_logic,
+    alert_lead_category,
+    alert_escalation,
+    alert_fusion,
+    live_ingest_sdo,
+    predict_flare_cnn,
+)
+
 STALE_FILES = [
-    # Updated to clear the new deep learning CSVs
     "data/processed/kp_predictions_lead3h.csv",
     "data/processed/kp_predictions_lead6h.csv",
     "data/processed/kp_storm_alerts_3h.csv",
     "data/processed/kp_storm_alerts_6h.csv",
     "data/processed/kp_storm_events_3h.csv",
     "data/processed/kp_storm_events_6h.csv",
+    "data/processed/kp_storm_events_lead_3h.csv",
+    "data/processed/kp_storm_events_lead_6h.csv",
     "data/processed/kp_storm_alerts_operational_3h.csv",
     "data/processed/kp_storm_alerts_operational_6h.csv",
     "data/processed/kp_storm_alerts_fused.csv",
-    "data/processed/solar_flare_forecast.csv"
+    "data/processed/solar_flare_forecast.csv",
 ]
-
-for f in STALE_FILES:
-    p = Path(f)
-    if p.exists():
-        p.unlink()
 
 STEPS = [
-    "pipeline.live_ingest_noaa",
-    "pipeline.build_features",
-
-    # NEW: Single Deep Learning TCN prediction (Replaces both quantile scripts)
-    "pipeline.predict_kp_tcn",
-
-    # Storm alerts
-    "pipeline.predict_storm_alerts",
-
-    # Event logic
-    "pipeline.alert_event_logic",
-
-    # Lead categories
-    "pipeline.alert_lead_category",
-
-    # Escalation + fusion
-    "pipeline.alert_escalation",
-    "pipeline.alert_fusion",
-
-    # 2. SDO Multi-Spectral Computer Vision Engine
-    "pipeline.live_ingest_sdo",
-    "pipeline.predict_flare_cnn",
+    ("pipeline.live_ingest_noaa", live_ingest_noaa.main),
+    ("pipeline.build_features", build_features.main),
+    ("pipeline.predict_kp_tcn", predict_kp_tcn.main),
+    ("pipeline.predict_storm_alerts", predict_storm_alerts.generate_alerts),
+    ("pipeline.alert_event_logic", alert_event_logic.main),
+    ("pipeline.alert_lead_category", alert_lead_category.main),
+    ("pipeline.alert_escalation", alert_escalation.main),
+    ("pipeline.alert_fusion", alert_fusion.main),
+    ("pipeline.live_ingest_sdo", live_ingest_sdo.main),
+    ("pipeline.predict_flare_cnn", predict_flare_cnn.main),
 ]
 
-for step in STEPS:
-    print(f"\n▶ Running {step}")
-    subprocess.run([sys.executable, "-m", step], check=True)
 
-DONE_FILE = Path("data/processed/.pipeline_complete")
-DONE_FILE.parent.mkdir(parents=True, exist_ok=True)
-DONE_FILE.write_text("ok")
+def clear_stale_outputs(base_dir: Path = BASE_DIR):
+    for rel in STALE_FILES:
+        p = base_dir / rel
+        if p.exists():
+            p.unlink()
 
-print("\n🌍 Live alert pipeline complete.")
+
+def run_pipeline(skip_ingest: bool = False):
+    clear_stale_outputs()
+    steps = (
+        [
+            (name, fn)
+            for name, fn in STEPS
+            if not skip_ingest or name not in ("pipeline.live_ingest_noaa", "pipeline.live_ingest_sdo")
+        ]
+    )
+
+    for name, fn in steps:
+        print(f"\n▶ Running {name}")
+        fn()
+
+    done_file = BASE_DIR / "data" / "processed" / ".pipeline_complete"
+    done_file.parent.mkdir(parents=True, exist_ok=True)
+    done_file.write_text("ok", encoding="utf-8")
+    print("\n🌍 Live alert pipeline complete.")
+
+
+if __name__ == "__main__":
+    run_pipeline()

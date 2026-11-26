@@ -1,21 +1,22 @@
+import time
+from pathlib import Path
 import pandas as pd
 import requests
-from pathlib import Path
 
-DATA_DIR = Path("data/raw")
+BASE_DIR = Path(__file__).resolve().parents[1]
+DATA_DIR = BASE_DIR / "data" / "raw"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SOLARWIND_FILE = DATA_DIR / "live_solarwind.csv"
 
 # --------------------------------------------------
 # FIX: THE LOCAL ROLLING BUFFER
-# We use the hyper-reliable 1-minute endpoints and stitch them 
+# We use the hyper-reliable 1-minute endpoints and stitch them
 # locally so we never rely on NOAA's 7-day file availability!
 # --------------------------------------------------
 PLASMA_URL = "https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json"
 MAG_URL = "https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json"
 KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"
 
-import time
 
 def fetch_table(url, time_col, retries=3, delay=2):
     for attempt in range(retries):
@@ -58,6 +59,7 @@ def fetch_table(url, time_col, retries=3, delay=2):
                 raise RuntimeError(f"❌ Failed permanently to fetch or decode JSON for {url}") from e
             time.sleep(delay)
 
+
 def main():
     print("📡 Fetching live 1-minute telemetry...")
     plasma = fetch_table(PLASMA_URL, "time_tag")
@@ -67,14 +69,14 @@ def main():
     plasma = plasma.rename(columns={
         "proton_density": "density",
         "proton_speed": "speed",
-        "proton_temperature": "temperature"
+        "proton_temperature": "temperature",
     })
 
     for c in ["density", "speed", "temperature"]:
         if c in plasma.columns:
             plasma[c] = pd.to_numeric(plasma[c], errors="coerce")
 
-    for c in ["bx_gsm", "by_gsm", "bz_gsm", "bt"]:
+    for c in ["bx_gsm", "by_gsm", "bz_gsm", "bx_gse", "by_gse", "bz_gse", "bt"]:
         if c in mag.columns:
             mag[c] = pd.to_numeric(mag[c], errors="coerce")
 
@@ -89,29 +91,32 @@ def main():
         suffixes=("_plasma", "_mag"),
     )
 
-    if new_solarwind["time"].dt.year.min() < 2020:
+    if new_solarwind.empty or new_solarwind["time"].dt.year.min() < 2020:
         raise RuntimeError("❌ Invalid historical timestamps detected in live NOAA ingest")
 
     print("💾 Updating local 7-day rolling buffer...")
     if SOLARWIND_FILE.exists():
-        old_solarwind = pd.read_csv(SOLARWIND_FILE, parse_dates=["time"])
+        old_solarwind = pd.read_csv(SOLARWIND_FILE)
+        old_solarwind["time"] = pd.to_datetime(old_solarwind["time"], utc=True, errors="coerce")
+        old_solarwind = old_solarwind.dropna(subset=["time"])
         combined = pd.concat([old_solarwind, new_solarwind], ignore_index=True)
     else:
         combined = new_solarwind
 
-    # Drop duplicates where the same minute was fetched twice
     combined = combined.drop_duplicates(subset=["time"], keep="last")
     combined = combined.sort_values("time").reset_index(drop=True)
 
-    # Enforce a 7-day maximum retention to prevent infinite file growth
-    cutoff_time = combined["time"].max() - pd.Timedelta(days=7)
-    combined = combined[combined["time"] >= cutoff_time]
+    if not combined.empty:
+        cutoff_time = combined["time"].max() - pd.Timedelta(days=7)
+        combined = combined[combined["time"] >= cutoff_time]
 
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     combined.to_csv(SOLARWIND_FILE, index=False)
     kp.to_csv(DATA_DIR / "live_kp_observed.csv", index=False)
-    
+
     print(f"✅ Rolling buffer updated: {len(combined)} rows available.")
     print("✅ Live NOAA ingestion complete")
+
 
 if __name__ == "__main__":
     main()

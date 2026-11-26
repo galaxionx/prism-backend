@@ -35,6 +35,24 @@ GOES_FLARES_URL = "https://services.swpc.noaa.gov/json/goes/primary/xray-flares-
 _yy, _xx = np.ogrid[:512, :512]
 DISK_MASK = ((_xx - 255.5) ** 2 + (_yy - 255.5) ** 2) <= (202.0 ** 2)
 
+_CACHED_CNN = None
+_CACHED_META = None
+
+
+def load_flare_artifacts():
+    """Loads and caches the MobileNetV2 flare CNN and v2.5 meta-learner JSON."""
+    global _CACHED_CNN, _CACHED_META
+    if _CACHED_META is None:
+        if not META_JSON_PATH.exists():
+            raise FileNotFoundError(f"❌ Missing v2.5 meta-learner JSON: {META_JSON_PATH}")
+        with open(META_JSON_PATH, "r", encoding="utf-8") as f:
+            _CACHED_META = json.load(f)
+    if _CACHED_CNN is None:
+        if not CNN_MODEL_PATH.exists():
+            raise FileNotFoundError(f"❌ Missing CNN model: {CNN_MODEL_PATH}")
+        _CACHED_CNN = tf.keras.models.load_model(CNN_MODEL_PATH, compile=False)
+    return _CACHED_CNN, _CACHED_META
+
 
 def build_physics_rgb(aia_path: Path, hmi_path: Path) -> np.ndarray:
     """Builds the 256x256x3 uint8 physics tensor: [AIA 193Å, |Bz|, PIL Shear]."""
@@ -170,24 +188,20 @@ def classify_flare_risk(prob: float, high_threshold: float) -> str:
 def main():
     print("👁️ Running SDO v2.5 Hybrid Calibrated Solar Flare Engine...")
 
-    if not CNN_MODEL_PATH.exists():
-        raise FileNotFoundError(f"❌ Missing CNN model: {CNN_MODEL_PATH}")
-    if not META_JSON_PATH.exists():
-        raise FileNotFoundError(f"❌ Missing v2.5 meta-learner JSON: {META_JSON_PATH}")
     if not AIA_IMG_PATH.exists() or not HMI_IMG_PATH.exists():
         print("⚠️ Warning: Live SDO images missing. Run live_ingest_sdo.py first.")
         return
 
-    with open(META_JSON_PATH, "r", encoding="utf-8") as f:
-        meta = json.load(f)
+    cnn_model, meta = load_flare_artifacts()
 
-    # 1. Build 3-channel physics tensor and save diagnostic PNG for the dashboard
+    # 1. Build 3-channel physics tensor and save diagnostic PNG atomically
     rgb_arr = build_physics_rgb(AIA_IMG_PATH, HMI_IMG_PATH)
-    Image.fromarray(rgb_arr).save(PHYSICS_RGB_PATH, format="PNG")
+    tmp_png = PHYSICS_RGB_PATH.with_suffix(".png.tmp")
+    Image.fromarray(rgb_arr).save(tmp_png, format="PNG")
+    tmp_png.replace(PHYSICS_RGB_PATH)
 
     # 2. Run MobileNetV2 vision backbone
     input_tensor = np.expand_dims(rgb_arr.astype(np.float32) / 255.0, axis=0)
-    cnn_model = tf.keras.models.load_model(CNN_MODEL_PATH, compile=False)
     cnn_prob = float(cnn_model.predict(input_tensor, verbose=0)[0][0])
     cnn_logit = prob_to_logit(cnn_prob)
 

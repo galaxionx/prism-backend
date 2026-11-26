@@ -27,6 +27,15 @@ SDO_LAYERS = {
 }
 
 
+def _clean_records(df: pd.DataFrame) -> list[dict]:
+    """Converts a DataFrame into JSON-safe Python dicts (replacing NaN/Inf with None)."""
+    clean = df.replace([float("inf"), float("-inf")], pd.NA)
+    return [
+        {k: (None if pd.isna(v) else v) for k, v in row.items()}
+        for row in clean.to_dict(orient="records")
+    ]
+
+
 @app.get("/api/status")
 def get_status():
     complete_flag = DATA_DIR / ".pipeline_complete"
@@ -41,8 +50,9 @@ def get_alerts():
     if not alert_file.exists():
         return {"latest_alert": None}
     df = pd.read_csv(alert_file)
-    latest = df.iloc[-1].to_dict()
-    return {"latest_alert": latest}
+    if df.empty:
+        return {"latest_alert": None}
+    return {"latest_alert": _clean_records(df.tail(1))[0]}
 
 
 @app.get("/api/telemetry")
@@ -51,8 +61,9 @@ def get_telemetry():
     if not feature_file.exists():
         return {"telemetry": None}
     df = pd.read_csv(feature_file)
-    latest = df.iloc[-1].to_dict()
-    return {"telemetry": latest}
+    if df.empty:
+        return {"telemetry": None}
+    return {"telemetry": _clean_records(df.tail(1))[0]}
 
 
 @app.get("/api/history")
@@ -62,10 +73,12 @@ def get_history():
         return {"history": []}
 
     df = pd.read_csv(feature_file)
+    if df.empty:
+        return {"history": []}
     df_24h = df.tail(24).copy()
     df_24h["time_iso"] = pd.to_datetime(df_24h["time"]).astype(str)
 
-    records = df_24h[["time_iso", "flow_speed", "bz_gse", "p_dyn", "bt"]].to_dict(orient="records")
+    records = _clean_records(df_24h[["time_iso", "flow_speed", "bz_gse", "p_dyn", "bt"]])
     return {"history": records}
 
 
