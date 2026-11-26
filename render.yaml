@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: prism-space-weather-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: PRISM_ENV
+        value: production
+      - key: PRISM_ENABLE_DOCS
+        value: "false"
+      - key: PRISM_TRUST_PROXY
+        value: "true"
+      - key: PRISM_AUTO_SYNC_ON_STARTUP
+        value: "true"
+      - key: PRISM_SYNC_COOLDOWN_SEC
+        value: "60"
+      - key: PRISM_SYNC_TOKEN
+        generateValue: true
+      - key: PRISM_ALLOWED_ORIGINS
+        sync: false

@@ -1,5 +1,6 @@
 import asyncio
 from collections import deque
+from contextlib import asynccontextmanager
 import hmac
 import ipaddress
 import json
@@ -42,16 +43,83 @@ def _docs_enabled() -> bool:
     return os.getenv("PRISM_ENABLE_DOCS", default).strip().lower() == "true"
 
 
+def _parse_allowed_hosts() -> list[str]:
+    hosts = _parse_csv_env(
+        "PRISM_ALLOWED_HOSTS",
+        "localhost,127.0.0.1,testserver,*.localhost",
+    )
+    # Automatically allow the platform-assigned public hostname on Render / Hugging Face
+    for env_var in ("RENDER_EXTERNAL_HOSTNAME", "SPACE_HOST"):
+        host = os.getenv(env_var, "").strip()
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _start_background_sync_now(enforce_cooldown: bool = False) -> str:
+    global _is_syncing, _last_sync_started_epoch
+    cooldown = max(0, int(os.getenv("PRISM_SYNC_COOLDOWN_SEC", "60")))
+    with _sync_lock:
+        if _is_syncing:
+            return "already_running"
+        if enforce_cooldown:
+            elapsed = time.monotonic() - _last_sync_started_epoch
+            if _last_sync_started_epoch > 0.0 and elapsed < cooldown:
+                retry_after = max(1, math.ceil(cooldown - elapsed))
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Pipeline sync cooldown active. Retry in {retry_after}s.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+        _is_syncing = True
+        _last_sync_started_epoch = time.monotonic()
+        _sync_state.update({
+            "running": True,
+            "status": "running",
+            "step": 0,
+            "total_steps": PIPELINE_TOTAL_STEPS,
+            "current_step": "starting",
+            "error": None,
+        })
+        threading.Thread(target=_run_pipeline_bg, daemon=True).start()
+    return "started"
+
+
+async def _periodic_sync_loop(interval_sec: int, stop_event: asyncio.Event):
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+        except asyncio.TimeoutError:
+            _start_background_sync_now()
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    auto_startup = os.getenv("PRISM_AUTO_SYNC_ON_STARTUP", "false").strip().lower() == "true"
+    interval_sec = max(0, int(os.getenv("PRISM_AUTO_SYNC_INTERVAL_SEC", "0")))
+    if auto_startup and not (DATA_DIR / ".pipeline_complete").exists():
+        _start_background_sync_now()
+
+    stop_event = asyncio.Event()
+    scheduler_task = None
+    if interval_sec > 0:
+        scheduler_task = asyncio.create_task(_periodic_sync_loop(interval_sec, stop_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+
+
 ALLOWED_ORIGINS = _parse_allowed_origins()
-ALLOWED_HOSTS = _parse_csv_env(
-    "PRISM_ALLOWED_HOSTS",
-    "localhost,127.0.0.1,testserver,*.localhost",
-)
+ALLOWED_HOSTS = _parse_allowed_hosts()
 ENABLE_DOCS = _docs_enabled()
 
 app = FastAPI(
     title="Space Weather Operations API",
     version="2.0.0",
+    lifespan=_lifespan,
     docs_url="/docs" if ENABLE_DOCS else None,
     redoc_url="/redoc" if ENABLE_DOCS else None,
     openapi_url="/openapi.json" if ENABLE_DOCS else None,
@@ -562,33 +630,8 @@ def _run_pipeline_bg():
 
 @app.post("/api/sync")
 def trigger_sync(request: Request = None):
-    global _is_syncing, _last_sync_started_epoch
     _authorize_sync(request)
-    cooldown = max(0, int(os.getenv("PRISM_SYNC_COOLDOWN_SEC", "60")))
-
-    with _sync_lock:
-        if _is_syncing:
-            return {"status": "already_running"}
-        elapsed = time.monotonic() - _last_sync_started_epoch
-        if _last_sync_started_epoch > 0.0 and elapsed < cooldown:
-            retry_after = max(1, math.ceil(cooldown - elapsed))
-            raise HTTPException(
-                status_code=429,
-                detail=f"Pipeline sync cooldown active. Retry in {retry_after}s.",
-                headers={"Retry-After": str(retry_after)},
-            )
-        _is_syncing = True
-        _last_sync_started_epoch = time.monotonic()
-        _sync_state.update({
-            "running": True,
-            "status": "running",
-            "step": 0,
-            "total_steps": PIPELINE_TOTAL_STEPS,
-            "current_step": "starting",
-            "error": None,
-        })
-        threading.Thread(target=_run_pipeline_bg, daemon=True).start()
-    return {"status": "started"}
+    return {"status": _start_background_sync_now(enforce_cooldown=True)}
 
 
 @app.get("/api/sync/stream")
