@@ -235,6 +235,14 @@ def get_kp_comparison():
             else:
                 sub = sub.tail(48)
 
+            # Future unstarted 3h blocks marked "estimated" by SWPC forecast JSON are predictions
+            if "observed" in sub.columns:
+                now_utc = pd.Timestamp.now(tz="UTC")
+                future_est = (sub["_ts"] > now_utc) & (
+                    sub["observed"].astype(str).str.lower() == "estimated"
+                )
+                sub.loc[future_est, "observed"] = "predicted"
+
             sub["time_iso"] = sub["_ts"].astype(str)
             sub["kp"] = pd.to_numeric(sub["kp"], errors="coerce").round(2)
             cols = [c for c in ["time_iso", "kp", "observed", "noaa_scale"] if c in sub.columns]

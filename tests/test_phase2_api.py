@@ -87,6 +87,29 @@ class TestPhase2Endpoints(unittest.TestCase):
             self.assertNotIn("2026-11-27 03:00:00+00:00", returned_times)
             self.assertNotIn("2026-11-26 09:00:00+00:00", returned_times)
 
+            # Unstarted future bins labeled "estimated" by NOAA forecast JSON must become "predicted"
+            now_h = pd.Timestamp.now(tz="UTC").floor("1h")
+            pd.DataFrame({
+                "time": [(now_h - pd.Timedelta(hours=3)).isoformat(), now_h.isoformat()],
+                "kp_pred": [0.7, 0.8],
+            }).to_csv(d / "kp_predictions_lead3h.csv", index=False)
+            pd.DataFrame({
+                "time": [(now_h - pd.Timedelta(hours=3)).isoformat(), now_h.isoformat()],
+                "kp_pred": [0.9, 1.0],
+            }).to_csv(d / "kp_predictions_lead6h.csv", index=False)
+            pd.DataFrame({
+                "time_tag": [
+                    (now_h - pd.Timedelta(hours=3)).isoformat(),
+                    (now_h + pd.Timedelta(hours=3)).isoformat(),
+                ],
+                "kp": [1.0, 5.0],
+                "observed": ["observed", "estimated"],
+            }).to_csv(raw / "live_kp_observed.csv", index=False)
+            with patch.object(api, "DATA_DIR", d), patch.object(api, "RAW_DIR", raw):
+                future_comp = api.get_kp_comparison()
+            self.assertEqual(future_comp["noaa_kp"][0]["observed"], "observed")
+            self.assertEqual(future_comp["noaa_kp"][1]["observed"], "predicted")
+
     def test_nan_and_empty_csv_resilience_across_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
