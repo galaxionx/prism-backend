@@ -1,0 +1,28 @@
+# ============================
+# Kp Storm Alert Configuration
+# ============================
+
+lead_hours: 3
+
+storm_threshold_kp: 5.0
+
+quantiles:
+  low: 0.10
+  median: 0.50
+  high: 0.90
+
+alert_rules:
+  LOW:
+    condition: "kp_q90 < 5.0"
+
+  WATCH:
+    condition: "kp_q50 >= 5.0 and kp_q90 < 6.0"
+
+  WARNING:
+    condition: "kp_q50 >= 6.0 and kp_q90 < 7.0"
+
+  SEVERE:
+    condition: "kp_q90 >= 7.0"
+
+output:
+  alerts_file: "kp_storm_alerts_3h.csv"

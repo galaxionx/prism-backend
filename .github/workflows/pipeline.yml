@@ -1,0 +1,56 @@
+name: Space Weather Pipeline
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+
+    env:
+      GH_PAT: ${{ secrets.GH_PAT }}
+
+    steps:
+      - name: Checkout repo (NO LFS)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: false
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # ✅ STEP 1 — sync repo BEFORE touching files
+      - name: Sync with remote
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git pull origin main --rebase
+
+      # ✅ STEP 2 — generate / overwrite CSVs
+      - name: Run live pipeline
+        run: |
+          python run_live_pipeline.py
+
+      # ✅ STEP 3 — commit overwritten CSVs + heartbeat (forces Streamlit reboot)
+      - name: Commit updated data + heartbeat
+        run: |
+           date -u +"%Y-%m-%d %H:%M:%S UTC" > dashboard/heartbeat.txt
+
+           git add data/raw/*.csv data/processed/*.csv dashboard/heartbeat.txt
+           git commit -m "🔄 Auto-update space weather data" || echo "No changes"
+           git push origin main
+
