@@ -13,6 +13,7 @@ import pandas as pd
 import requests
 from PIL import Image, ImageFilter
 import tensorflow as tf
+from pipeline.model_loader import verify_artifact_sha256
 
 # ============================
 # Paths & Configuration
@@ -46,11 +47,13 @@ def load_flare_artifacts():
     if _CACHED_META is None:
         if not META_JSON_PATH.exists():
             raise FileNotFoundError(f"❌ Missing v2.5 meta-learner JSON: {META_JSON_PATH}")
+        verify_artifact_sha256(META_JSON_PATH)
         with open(META_JSON_PATH, "r", encoding="utf-8") as f:
             _CACHED_META = json.load(f)
     if _CACHED_CNN is None:
         if not CNN_MODEL_PATH.exists():
             raise FileNotFoundError(f"❌ Missing CNN model: {CNN_MODEL_PATH}")
+        verify_artifact_sha256(CNN_MODEL_PATH)
         _CACHED_CNN = tf.keras.models.load_model(CNN_MODEL_PATH, compile=False)
     return _CACHED_CNN, _CACHED_META
 

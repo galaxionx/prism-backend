@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import tensorflow as tf
+from pipeline.model_loader import verify_artifact_sha256
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data" / "processed"
@@ -30,17 +31,21 @@ def load_artifacts(models_dir: Path = MODELS_DIR) -> dict:
         return _ARTIFACTS
 
     print("Loading industry-grade TCN space weather models...")
+    scaler_path = models_dir / "omni_scaler.pkl"
+    model_3h_path = models_dir / "tcn_kp_forecast_3h.keras"
+    model_6h_path = models_dir / "tcn_kp_forecast_6h.keras"
+
+    verify_artifact_sha256(scaler_path)
+    verify_artifact_sha256(model_3h_path)
+    verify_artifact_sha256(model_6h_path)
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=UserWarning)
-        with open(models_dir / "omni_scaler.pkl", "rb") as f:
+        with open(scaler_path, "rb") as f:
             scaler = pickle.load(f)
 
-    model_3h = tf.keras.models.load_model(
-        models_dir / "tcn_kp_forecast_3h.keras", compile=False
-    )
-    model_6h = tf.keras.models.load_model(
-        models_dir / "tcn_kp_forecast_6h.keras", compile=False
-    )
+    model_3h = tf.keras.models.load_model(model_3h_path, compile=False)
+    model_6h = tf.keras.models.load_model(model_6h_path, compile=False)
 
     artifacts = {
         "scaler": scaler,

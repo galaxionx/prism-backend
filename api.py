@@ -1,30 +1,68 @@
 import asyncio
+from collections import deque
+import hmac
 import json
+import math
 import os
 import threading
+import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="Space Weather Operations API", version="2.0.0")
 
-_origins_env = os.getenv("PRISM_ALLOWED_ORIGINS", "*").strip()
-ALLOWED_ORIGINS = (
-    ["*"]
-    if _origins_env == "*"
-    else [o.strip() for o in _origins_env.split(",") if o.strip()]
+def _is_production() -> bool:
+    return os.getenv("PRISM_ENV", "development").strip().lower() == "production"
+
+
+def _parse_csv_env(name: str, default: str) -> list[str]:
+    raw = os.getenv(name, default).strip()
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _parse_allowed_origins() -> list[str]:
+    origins = _parse_csv_env(
+        "PRISM_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    )
+    # Never permit wildcard '*' CORS across operational API endpoints
+    return [o for o in origins if o != "*"]
+
+
+def _docs_enabled() -> bool:
+    default = "false" if _is_production() else "true"
+    return os.getenv("PRISM_ENABLE_DOCS", default).strip().lower() == "true"
+
+
+ALLOWED_ORIGINS = _parse_allowed_origins()
+ALLOWED_HOSTS = _parse_csv_env(
+    "PRISM_ALLOWED_HOSTS",
+    "localhost,127.0.0.1,testserver,*.localhost",
+)
+ENABLE_DOCS = _docs_enabled()
+
+app = FastAPI(
+    title="Space Weather Operations API",
+    version="2.0.0",
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url="/redoc" if ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
 )
 
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -40,9 +78,15 @@ SDO_LAYERS = {
 }
 
 PIPELINE_TOTAL_STEPS = 10
+LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 
 _sync_lock = threading.Lock()
+_rate_lock = threading.Lock()
+_sse_lock = threading.Lock()
+_rate_buckets: dict[tuple[str, str], deque[float]] = {}
 _is_syncing = False
+_last_sync_started_epoch: float = 0.0
+_active_sse_clients = 0
 _sync_state: dict[str, Any] = {
     "running": False,
     "status": "idle",
@@ -52,6 +96,121 @@ _sync_state: dict[str, Any] = {
     "error": None,
     "last_completed_at": None,
 }
+
+
+def _extract_client_ip(request: Request) -> str:
+    trust_proxy = os.getenv("PRISM_TRUST_PROXY", "false").strip().lower() == "true"
+    if trust_proxy:
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate_limit(
+    bucket: str,
+    client_ip: str,
+    limit: int,
+    window_sec: float = 60.0,
+) -> tuple[bool, int]:
+    now = time.monotonic()
+    cutoff = now - window_sec
+    key = (bucket, client_ip)
+    with _rate_lock:
+        if len(_rate_buckets) > 2048:
+            stale = [k for k, dq in _rate_buckets.items() if not dq or dq[-1] < cutoff]
+            for k in stale:
+                del _rate_buckets[k]
+        dq = _rate_buckets.setdefault(key, deque())
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            retry_after = max(1, math.ceil(window_sec - (now - dq[0])))
+            return False, retry_after
+        dq.append(now)
+    return True, 0
+
+
+def _authorize_sync(request: Request | None) -> None:
+    """Enforces PRISM_SYNC_TOKEN in production/remote calls, allowing loopback in local dev."""
+    configured = os.getenv("PRISM_SYNC_TOKEN", "").strip()
+    provided = ""
+    client_ip = "unknown"
+    if request is not None:
+        client_ip = _extract_client_ip(request)
+        api_key = request.headers.get("x-api-key", "").strip()
+        auth_header = request.headers.get("authorization", "").strip()
+        if api_key:
+            provided = api_key
+        elif auth_header.lower().startswith("bearer "):
+            provided = auth_header[7:].strip()
+
+    if configured:
+        if not provided or not hmac.compare_digest(provided, configured):
+            raise HTTPException(
+                status_code=401,
+                detail="Valid operator sync token required.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return
+
+    if _is_production():
+        raise HTTPException(
+            status_code=403,
+            detail="Pipeline sync is disabled until PRISM_SYNC_TOKEN is configured.",
+        )
+
+    if client_ip not in LOOPBACK_CLIENTS:
+        raise HTTPException(
+            status_code=403,
+            detail="Remote pipeline sync requires PRISM_SYNC_TOKEN.",
+        )
+
+
+@app.middleware("http")
+async def security_and_rate_limit_middleware(request: Request, call_next):
+    path = request.url.path
+    if request.method != "OPTIONS":
+        client_ip = _extract_client_ip(request)
+        if path == "/api/sync" and request.method == "POST":
+            limit = int(os.getenv("PRISM_SYNC_RATE_LIMIT_PER_MIN", "6"))
+            allowed, retry = _check_rate_limit("sync", client_ip, limit, 60.0)
+        else:
+            limit = int(os.getenv("PRISM_RATE_LIMIT_PER_MIN", "120"))
+            allowed, retry = _check_rate_limit("api", client_ip, limit, 60.0)
+
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded. Retry shortly."},
+                headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
+            )
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    )
+    response.headers.setdefault("X-XSS-Protection", "0")
+    response.headers.setdefault("Cache-Control", "no-store")
+    if path.startswith("/api/sdo/"):
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "cross-origin")
+    else:
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-site")
+
+    trust_proxy = os.getenv("PRISM_TRUST_PROXY", "false").strip().lower() == "true"
+    forwarded_proto = (
+        request.headers.get("x-forwarded-proto", "").lower() if trust_proxy else ""
+    )
+    if _is_production() or request.url.scheme == "https" or forwarded_proto == "https":
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+        )
+    return response
 
 
 def _clean_records(df: pd.DataFrame) -> list[dict]:
@@ -115,6 +274,7 @@ def get_health():
     return {
         "status": "ok" if all(models_present.values()) else "degraded",
         "version": app.version,
+        "sync_protected": bool(os.getenv("PRISM_SYNC_TOKEN", "").strip() or _is_production()),
         "models_present": models_present,
         "feeds": {
             "solarwind_rows": _csv_row_count(RAW_DIR / "live_solarwind.csv"),
@@ -333,11 +493,15 @@ def get_flare_details():
 @app.get("/api/sdo/{layer}")
 def get_sdo_image(layer: str):
     if layer not in SDO_LAYERS:
-        raise HTTPException(status_code=404, detail="Invalid layer. Use: aia_193, hmi_mag, physics_rgb")
+        raise HTTPException(
+            status_code=404,
+            detail="Invalid layer. Use: aia_193, hmi_mag, physics_rgb",
+        )
     filename, media_type = SDO_LAYERS[layer]
-    img_path = SDO_DIR / filename
-    if not img_path.exists():
-        raise HTTPException(status_code=404, detail=f"{filename} not generated yet")
+    sdo_root = SDO_DIR.resolve()
+    img_path = (SDO_DIR / filename).resolve()
+    if not img_path.is_relative_to(sdo_root) or not img_path.is_file():
+        raise HTTPException(status_code=404, detail="Requested solar imagery unavailable.")
     return FileResponse(img_path, media_type=media_type, headers={"Cache-Control": "no-store"})
 
 
@@ -371,25 +535,37 @@ def _run_pipeline_bg():
                 "error": None,
                 "last_completed_at": datetime.now(timezone.utc).isoformat(),
             })
-    except Exception as e:
-        print(f"❌ Background pipeline sync failed: {e}")
+    except Exception:
+        traceback.print_exc()
         with _sync_lock:
             _sync_state.update({
                 "running": False,
                 "status": "error",
-                "error": str(e),
+                "error": "Pipeline synchronization failed. Check server logs.",
             })
     finally:
         _is_syncing = False
 
 
 @app.post("/api/sync")
-def trigger_sync():
-    global _is_syncing
+def trigger_sync(request: Request = None):
+    global _is_syncing, _last_sync_started_epoch
+    _authorize_sync(request)
+    cooldown = max(0, int(os.getenv("PRISM_SYNC_COOLDOWN_SEC", "60")))
+
     with _sync_lock:
         if _is_syncing:
             return {"status": "already_running"}
+        elapsed = time.monotonic() - _last_sync_started_epoch
+        if _last_sync_started_epoch > 0.0 and elapsed < cooldown:
+            retry_after = max(1, math.ceil(cooldown - elapsed))
+            raise HTTPException(
+                status_code=429,
+                detail=f"Pipeline sync cooldown active. Retry in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
         _is_syncing = True
+        _last_sync_started_epoch = time.monotonic()
         _sync_state.update({
             "running": True,
             "status": "running",
@@ -405,18 +581,34 @@ def trigger_sync():
 @app.get("/api/sync/stream")
 async def stream_sync_progress():
     """Server-Sent Events stream reporting real-time pipeline step progress."""
+    max_clients = max(1, int(os.getenv("PRISM_MAX_SSE_CLIENTS", "10")))
+    global _active_sse_clients
+    with _sse_lock:
+        if _active_sse_clients >= max_clients:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many active telemetry progress streams.",
+            )
+
     async def event_generator():
+        global _active_sse_clients
+        with _sse_lock:
+            _active_sse_clients += 1
         last_sent = None
-        for _ in range(240):
-            with _sync_lock:
-                snapshot = dict(_sync_state)
-            payload = json.dumps(snapshot)
-            if payload != last_sent:
-                yield f"data: {payload}\n\n"
-                last_sent = payload
-            if not snapshot["running"]:
-                break
-            await asyncio.sleep(0.5)
+        try:
+            for _ in range(120):
+                with _sync_lock:
+                    snapshot = dict(_sync_state)
+                payload = json.dumps(snapshot)
+                if payload != last_sent:
+                    yield f"data: {payload}\n\n"
+                    last_sent = payload
+                if not snapshot["running"]:
+                    break
+                await asyncio.sleep(0.5)
+        finally:
+            with _sse_lock:
+                _active_sse_clients = max(0, _active_sse_clients - 1)
 
     return StreamingResponse(
         event_generator(),

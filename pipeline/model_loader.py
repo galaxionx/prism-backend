@@ -1,6 +1,31 @@
-import requests
+import hashlib
+import json
 import os
 from pathlib import Path
+import requests
+
+
+def verify_artifact_sha256(
+    artifact_path: Path,
+    manifest_path: Path | None = None,
+) -> bool:
+    """Verifies SHA-256 checksum against artifact_checksums.json when present in the model directory."""
+    manifest = manifest_path or (artifact_path.parent / "artifact_checksums.json")
+    if not manifest.exists():
+        return False
+
+    checksums = json.loads(manifest.read_text(encoding="utf-8"))
+    expected = checksums.get(artifact_path.name)
+    if not expected:
+        return False
+
+    digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+    if digest.lower() != str(expected).lower():
+        raise ValueError(
+            f"Integrity check failed for model artifact '{artifact_path.name}'"
+        )
+    return True
+
 
 def download_model(model_name: str, out_path: Path):
     """

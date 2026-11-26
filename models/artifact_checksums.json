@@ -1,0 +1,7 @@
+{
+  "omni_scaler.pkl": "bdb86d63809ca8237b1c0d6760f52cf6b6414a228233b92428450b3414cc2fcd",
+  "tcn_kp_forecast_3h.keras": "47fbb98cf9b13572b36e5591b05710f9f02d71fa8c5e44b93bbf0e66e579343c",
+  "tcn_kp_forecast_6h.keras": "9ebbc3e6efff66018732cc2ab72e4b9851caecda7f8061daeaeeed432fc6b622",
+  "sdo_flare_cnn_v2.keras": "c0ed78b013cfafb12f4c706b15e9d80c04f5efd8e061e2c75570914f807ce5e4",
+  "sdo_flare_meta_v2_5.json": "9e61b93f233d6c85c71bdc88afca11e2ad9c27e6c213828cd5901bfc27aa9105"
+}
