@@ -167,6 +167,20 @@ class TestSplitWorkerArchitecture(unittest.TestCase):
                     collected = publish_bundle.collect_bundle_files(base_dir=root)
                     self.assertEqual(sorted(collected.keys()), sorted(files_payload.keys()))
 
+    def test_restore_prior_solarwind_buffer_preserves_7day_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_bytes = b"time,speed,density,bt,bz_gse\n2026-11-25T00:00:00+00:00,400,5,6,-1\n"
+            fake_payload = {"files": {"live_solarwind.csv": base64.b64encode(csv_bytes).decode("ascii")}}
+            fake_resp = SimpleNamespace(status_code=200, json=lambda: fake_payload)
+
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": "galaxionx/prism-backend"}, clear=False), \
+                 patch.object(publish_bundle.requests, "get", return_value=fake_resp) as mock_get:
+                restored = publish_bundle.restore_prior_state_before_run(base_dir=root)
+                self.assertTrue(restored)
+                mock_get.assert_called_once()
+                self.assertEqual((root / "data" / "raw" / "live_solarwind.csv").read_bytes(), csv_bytes)
+
     def test_fast_ingest_and_cached_goes_calibration_work_without_tensorflow(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

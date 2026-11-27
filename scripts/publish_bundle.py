@@ -72,10 +72,48 @@ def publish_bundle(
     raise RuntimeError(f"Failed to publish worker bundle to {endpoint}: {last_err}")
 
 
+def restore_prior_state_before_run(base_dir: Path = BASE_DIR) -> bool:
+    """Downloads prior rolling solar-wind buffer from GitHub Release so Actions accumulates 7-day history."""
+    bundle_url = os.getenv("PRISM_STATE_BUNDLE_URL", "").strip()
+    if not bundle_url:
+        gh_repo = os.getenv("GITHUB_REPOSITORY", "").strip()
+        if gh_repo:
+            bundle_url = f"https://github.com/{gh_repo}/releases/download/latest-state/latest-state.json"
+    if not bundle_url or not bundle_url.startswith("https://"):
+        return False
+
+    try:
+        resp = requests.get(bundle_url, timeout=20)
+        if resp.status_code != 200:
+            return False
+        payload = resp.json()
+        files = payload.get("files") if isinstance(payload, dict) else None
+        if not isinstance(files, dict):
+            return False
+
+        restored_any = False
+        for fname in ("live_solarwind.csv",):
+            b64_data = files.get(fname)
+            if isinstance(b64_data, str) and b64_data:
+                raw_bytes = base64.b64decode(b64_data.encode("ascii"), validate=True)
+                target = base_dir / "data" / "raw" / fname
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw_bytes)
+                restored_any = True
+                print(f"Restored prior {fname} ({len(raw_bytes)} bytes) for 7-day rolling TCN buffer.")
+        return restored_any
+    except Exception as exc:
+        print(f"Notice: Could not restore prior state bundle ({exc}); starting fresh.")
+        return False
+
+
 def main():
     render_api_url = os.getenv("RENDER_API_URL", "").strip()
     sync_token = os.getenv("PRISM_SYNC_TOKEN", "").strip()
     skip_ingest = os.getenv("PRISM_SKIP_INGEST", "false").strip().lower() == "true"
+
+    if not skip_ingest:
+        restore_prior_state_before_run()
 
     run_live_pipeline.run_pipeline(skip_ingest=skip_ingest)
     files_b64 = collect_bundle_files()
