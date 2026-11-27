@@ -46,7 +46,7 @@ class TestSecurityControls(unittest.TestCase):
             api._last_sync_started_epoch = 0.0
 
     def test_cors_never_allows_wildcard_and_defaults_to_localhost(self):
-        with patch.dict(os.environ, {"PRISM_ALLOWED_ORIGINS": "*,https://prism.space"}, clear=False):
+        with patch.dict(os.environ, {"PRISM_ALLOWED_ORIGINS": "*,https://prism.space/"}, clear=False):
             origins = api._parse_allowed_origins()
             self.assertEqual(origins, ["https://prism.space"])
             self.assertNotIn("*", origins)

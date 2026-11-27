@@ -38,8 +38,8 @@ def _parse_allowed_origins() -> list[str]:
         "PRISM_ALLOWED_ORIGINS",
         "http://localhost:3000,http://127.0.0.1:3000,http://[::1]:3000",
     )
-    # Never permit wildcard '*' CORS across operational API endpoints
-    return [o for o in origins if o != "*"]
+    # Never permit wildcard '*' CORS across operational API endpoints; strip trailing '/'
+    return [o.rstrip("/") for o in origins if o and o != "*"]
 
 
 def _docs_enabled() -> bool:
