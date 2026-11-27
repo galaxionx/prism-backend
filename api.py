@@ -64,16 +64,29 @@ def _is_api_only() -> bool:
     return os.getenv("PRISM_API_ONLY", "false").strip().lower() == "true"
 
 
-def _dispatch_github_ml_worker() -> None:
+def _set_worker_dispatch_state(status: str, error: str | None = None) -> None:
+    with _sync_lock:
+        _sync_state["ml_worker_status"] = status
+        _sync_state["ml_worker_error"] = error
+
+
+def _dispatch_github_ml_worker() -> str:
     """Fires a non-blocking GitHub Actions repository_dispatch when configured in API-only mode."""
     repo = os.getenv("PRISM_GH_REPO", "").strip()
     token = os.getenv("PRISM_GH_DISPATCH_TOKEN", "").strip()
     if not repo or not token:
-        return
+        print("ℹ️ Skipping GitHub ML worker dispatch: PRISM_GH_REPO or PRISM_GH_DISPATCH_TOKEN unset.")
+        _set_worker_dispatch_state(
+            "missing_config",
+            "Set PRISM_GH_REPO and PRISM_GH_DISPATCH_TOKEN on API server to trigger Keras worker.",
+        )
+        return "missing_config"
+
+    _set_worker_dispatch_state("dispatching", None)
 
     def _post():
         try:
-            requests.post(
+            resp = requests.post(
                 f"https://api.github.com/repos/{repo}/dispatches",
                 headers={
                     "Authorization": f"Bearer {token}",
@@ -83,10 +96,20 @@ def _dispatch_github_ml_worker() -> None:
                 json={"event_type": "prism-sync"},
                 timeout=10,
             )
-        except Exception:
-            pass
+            if 200 <= resp.status_code < 300:
+                print(f"🚀 Dispatched GitHub ML worker ({repo}): HTTP {resp.status_code}")
+                _set_worker_dispatch_state("dispatched", None)
+            else:
+                msg = f"GitHub API HTTP {resp.status_code}"
+                print(f"⚠️ GitHub ML worker dispatch failed ({repo}): {msg}")
+                _set_worker_dispatch_state("failed", msg)
+        except Exception as exc:
+            msg = str(exc)[:160] or "dispatch request failed"
+            print(f"⚠️ GitHub ML worker dispatch error ({repo}): {msg}")
+            _set_worker_dispatch_state("failed", msg)
 
     threading.Thread(target=_post, daemon=True).start()
+    return "dispatching"
 
 
 def _restore_state_bundle_if_missing() -> None:
@@ -139,6 +162,10 @@ def _start_background_sync_now(
             "total_steps": total_steps,
             "current_step": "starting",
             "error": None,
+            "ml_worker_status": (
+                ("not_requested" if fast_only else "pending") if _is_api_only() else "local"
+            ),
+            "ml_worker_error": None,
         })
         threading.Thread(
             target=_run_pipeline_bg,
@@ -330,6 +357,8 @@ _sync_state: dict[str, Any] = {
     "current_step": "",
     "error": None,
     "last_completed_at": None,
+    "ml_worker_status": "idle",
+    "ml_worker_error": None,
 }
 
 
@@ -515,6 +544,11 @@ def get_health():
         "version": app.version,
         "runtime_mode": "api-only" if api_only else "full-keras",
         "sync_protected": bool(os.getenv("PRISM_SYNC_TOKEN", "").strip() or _is_production()),
+        "ml_worker_configured": (
+            bool(os.getenv("PRISM_GH_REPO", "").strip() and os.getenv("PRISM_GH_DISPATCH_TOKEN", "").strip())
+            if api_only
+            else None
+        ),
         "models_present": models_present,
         "feeds": {
             "solarwind_rows": _csv_row_count(RAW_DIR / "live_solarwind.csv"),
@@ -794,9 +828,14 @@ def _run_pipeline_bg(fast_only: bool = False):
 def trigger_sync(request: Request = None):
     _authorize_sync(request)
     status = _start_background_sync_now(enforce_cooldown=True)
+    worker_status = None
     if _is_api_only() and status == "started":
-        _dispatch_github_ml_worker()
-    return {"status": status}
+        worker_status = _dispatch_github_ml_worker()
+    return {
+        "status": status,
+        "mode": "api-only" if _is_api_only() else "full",
+        "ml_worker_status": worker_status,
+    }
 
 
 @app.post("/api/ingest-fast")

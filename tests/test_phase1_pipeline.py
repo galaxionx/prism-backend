@@ -103,6 +103,46 @@ class TestBuildFeatures(unittest.TestCase):
         self.assertEqual(selected.iloc[0]["source"], "SOLAR1")
         self.assertAlmostEqual(float(selected.iloc[0]["density"]), 1.25, places=4)
 
+    def test_ace_1h_historical_backfill_fills_missing_hours_and_skips_when_sufficient(self):
+        rtsw_times = pd.date_range("2026-11-26 11:00:00+00:00", periods=24, freq="1h")
+        rtsw_df = pd.DataFrame({
+            "time": rtsw_times,
+            "active_plasma": True,
+            "active_mag": True,
+            "speed": 310.0,
+            "density": 2.0,
+            "bt": 6.0,
+            "bz_gse": -1.5,
+            "by_gsm": 1.0,
+        })
+
+        ace_times = pd.date_range("2026-11-20 11:00:00+00:00", periods=168, freq="1h")
+        ace_df = pd.DataFrame({
+            "time": ace_times,
+            "active_plasma": False,
+            "active_mag": False,
+            "speed": 420.0,
+            "density": 5.0,
+            "bt": 9.0,
+            "bz_gse": -3.0,
+            "by_gsm": 2.0,
+        })
+
+        with patch.object(live_ingest_noaa, "fetch_ace_1h_backfill", return_value=ace_df) as mock_ace:
+            merged = live_ingest_noaa.merge_with_historical_backfill(rtsw_df)
+            mock_ace.assert_called_once()
+            self.assertGreaterEqual(len(merged["time"].dt.floor("1h").unique()), 168)
+            # Overlapping RTSW hour must retain RTSW active telemetry rather than ACE 1h
+            latest_row = merged[merged["time"] == rtsw_times[0]].iloc[0]
+            self.assertAlmostEqual(float(latest_row["speed"]), 310.0, places=4)
+            self.assertTrue(bool(latest_row["active_plasma"]))
+
+        # When rolling buffer already covers >= 72 hours, skip extra ACE archive fetch
+        with patch.object(live_ingest_noaa, "fetch_ace_1h_backfill") as mock_ace_skip:
+            skipped = live_ingest_noaa.merge_with_historical_backfill(merged)
+            mock_ace_skip.assert_not_called()
+            self.assertEqual(len(skipped), len(merged))
+
 
 class TestTCNSlidingWindow(unittest.TestCase):
     def test_tcn_models_and_sliding_window_parity(self):

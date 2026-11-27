@@ -16,6 +16,10 @@ SOLARWIND_FILE = DATA_DIR / "live_solarwind.csv"
 PLASMA_URL = "https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json"
 MAG_URL = "https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json"
 KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"
+ACE_SWEPAM_1H_URL = "https://services.swpc.noaa.gov/json/ace/swepam/ace_swepam_1h.json"
+ACE_MAG_1H_URL = "https://services.swpc.noaa.gov/json/ace/mag/ace_mag_1h.json"
+MIN_HISTORY_HOURS_BEFORE_BACKFILL = 72
+BACKFILL_WINDOW_HOURS = 168
 
 
 def fetch_table(url, time_col, retries=3, delay=2):
@@ -84,6 +88,116 @@ def select_primary_stream(df: pd.DataFrame, quality_col: str) -> pd.DataFrame:
     return work.drop(columns=["_active_rank", "_qual_rank"])
 
 
+def _mask_physical_bounds(
+    series: pd.Series,
+    low: float,
+    high: float,
+    strict_low: bool = False,
+) -> pd.Series:
+    vals = pd.to_numeric(series, errors="coerce")
+    valid = vals.notna() & (vals > low if strict_low else vals >= low) & (vals <= high)
+    return vals.where(valid)
+
+
+def fetch_ace_1h_backfill(window_hours: int = BACKFILL_WINDOW_HOURS) -> pd.DataFrame:
+    """Fetches hourly NOAA ACE plasma + MAG archives to fill up to 7 days on cold starts."""
+    swepam = fetch_table(ACE_SWEPAM_1H_URL, "time_tag")
+    mag = fetch_table(ACE_MAG_1H_URL, "time_tag")
+
+    swepam = swepam.rename(columns={"dens": "density"})
+    swepam["time"] = swepam["time"].dt.floor("1h")
+    swepam["speed"] = (
+        _mask_physical_bounds(swepam["speed"], 100.0, 2500.0)
+        if "speed" in swepam.columns
+        else pd.Series(float("nan"), index=swepam.index)
+    )
+    swepam["density"] = (
+        _mask_physical_bounds(swepam["density"], 0.0, 500.0, strict_low=True)
+        if "density" in swepam.columns
+        else pd.Series(float("nan"), index=swepam.index)
+    )
+    swepam["temperature"] = (
+        _mask_physical_bounds(swepam["temperature"], 0.0, 1e7, strict_low=True)
+        if "temperature" in swepam.columns
+        else pd.Series(float("nan"), index=swepam.index)
+    )
+    swepam = (
+        swepam[["time", "speed", "density", "temperature"]]
+        .sort_values("time")
+        .drop_duplicates(subset=["time"], keep="last")
+    )
+
+    mag = mag.rename(columns={
+        "gse_bz": "bz_gse",
+        "gsm_by": "by_gsm",
+        "gsm_bz": "bz_gsm",
+        "gse_bx": "bx_gse",
+        "gse_by": "by_gse",
+        "gsm_bx": "bx_gsm",
+    })
+    mag["time"] = mag["time"].dt.floor("1h")
+    mag["bt"] = (
+        _mask_physical_bounds(mag["bt"], 0.0, 200.0, strict_low=True)
+        if "bt" in mag.columns
+        else pd.Series(float("nan"), index=mag.index)
+    )
+    mag_component_cols = [c for c in ("bz_gse", "by_gsm", "bz_gsm", "bx_gse", "by_gse", "bx_gsm") if c in mag.columns]
+    for col in mag_component_cols:
+        mag[col] = _mask_physical_bounds(mag[col], -200.0, 200.0)
+    mag = (
+        mag[["time", "bt", *mag_component_cols]]
+        .sort_values("time")
+        .drop_duplicates(subset=["time"], keep="last")
+    )
+
+    ace = pd.merge(swepam, mag, on="time", how="outer").sort_values("time").reset_index(drop=True)
+    if not ace.empty:
+        cutoff = ace["time"].max() - pd.Timedelta(hours=window_hours)
+        ace = ace[ace["time"] >= cutoff].copy()
+        ace["active_plasma"] = False
+        ace["active_mag"] = False
+        ace["source_plasma"] = "ACE_1H"
+        ace["source_mag"] = "ACE_1H"
+    return ace
+
+
+def merge_with_historical_backfill(
+    combined: pd.DataFrame,
+    min_hours: int = MIN_HISTORY_HOURS_BEFORE_BACKFILL,
+) -> pd.DataFrame:
+    """Backfills missing pre-RTSW hours (up to 7 days) from NOAA ACE 1h when rolling buffer is short."""
+    if combined.empty:
+        return combined
+
+    existing_hours = set(combined["time"].dt.floor("1h"))
+    if len(existing_hours) >= min_hours:
+        return combined
+
+    try:
+        ace_df = fetch_ace_1h_backfill(window_hours=BACKFILL_WINDOW_HOURS)
+    except Exception as exc:
+        print(f"⚠️ Warning: ACE 1h historical backfill skipped ({exc}).")
+        return combined
+
+    if ace_df.empty:
+        return combined
+
+    max_t = combined["time"].max()
+    min_t = max_t - pd.Timedelta(days=7)
+    missing_ace = ace_df[
+        (ace_df["time"] >= min_t)
+        & (ace_df["time"] <= max_t)
+        & (~ace_df["time"].dt.floor("1h").isin(existing_hours))
+    ]
+    if missing_ace.empty:
+        return combined
+
+    print(f"📦 Backfilled {len(missing_ace)} hourly ACE 1h records prior to RTSW window.")
+    merged = pd.concat([missing_ace, combined], ignore_index=True)
+    merged = merged.drop_duplicates(subset=["time"], keep="last")
+    return merged.sort_values("time").reset_index(drop=True)
+
+
 def main():
     print("📡 Fetching live 1-minute telemetry...")
     plasma = fetch_table(PLASMA_URL, "time_tag")
@@ -132,6 +246,7 @@ def main():
 
     combined = combined.drop_duplicates(subset=["time"], keep="last")
     combined = combined.sort_values("time").reset_index(drop=True)
+    combined = merge_with_historical_backfill(combined)
 
     if not combined.empty:
         cutoff_time = combined["time"].max() - pd.Timedelta(days=7)

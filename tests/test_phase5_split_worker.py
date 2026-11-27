@@ -229,6 +229,52 @@ class TestSplitWorkerArchitecture(unittest.TestCase):
                 self.assertEqual(res, {"status": "started", "mode": "fast-ingest"})
                 fake_thread.return_value.start.assert_called_once()
 
+    def test_api_only_sync_reports_missing_and_dispatched_ml_worker_status(self):
+        with patch.dict(
+            os.environ,
+            {
+                "PRISM_ENV": "development",
+                "PRISM_API_ONLY": "true",
+                "PRISM_SYNC_TOKEN": "",
+                "PRISM_GH_REPO": "",
+                "PRISM_GH_DISPATCH_TOKEN": "",
+            },
+            clear=False,
+        ):
+            self.assertFalse(api.get_health()["ml_worker_configured"])
+            with patch.object(api.threading, "Thread"):
+                res = api.trigger_sync(_fake_json_request(client_host="127.0.0.1"))
+            self.assertEqual(res["status"], "started")
+            self.assertEqual(res["mode"], "api-only")
+            self.assertEqual(res["ml_worker_status"], "missing_config")
+            self.assertEqual(api.get_health()["sync_state"]["ml_worker_status"], "missing_config")
+
+        with api._sync_lock:
+            api._is_syncing = False
+            api._last_sync_started_epoch = 0.0
+
+        with patch.dict(
+            os.environ,
+            {
+                "PRISM_ENV": "development",
+                "PRISM_API_ONLY": "true",
+                "PRISM_SYNC_TOKEN": "",
+                "PRISM_GH_REPO": "galaxionx/prism-backend",
+                "PRISM_GH_DISPATCH_TOKEN": "github_pat_test",
+            },
+            clear=False,
+        ):
+            self.assertTrue(api.get_health()["ml_worker_configured"])
+            fake_resp = SimpleNamespace(status_code=204, text="")
+            with patch.object(api.requests, "post", return_value=fake_resp) as mock_post, \
+                 patch.object(api.threading, "Thread", side_effect=lambda target, **kw: SimpleNamespace(start=target)):
+                with patch.object(api, "_run_pipeline_bg"):
+                    res = api.trigger_sync(_fake_json_request(client_host="127.0.0.1"))
+            self.assertEqual(res["status"], "started")
+            self.assertEqual(res["ml_worker_status"], "dispatching")
+            mock_post.assert_called_once()
+            self.assertEqual(api.get_health()["sync_state"]["ml_worker_status"], "dispatched")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
