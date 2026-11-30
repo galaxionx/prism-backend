@@ -1,0 +1,7 @@
+{
+  "sdo_flare_vision_v3.keras": "e298d22eacac17c7497a1301137997ecd7e9ef2d38e239c2d93402116cba430f",
+  "tcn_flare_t1_v4_0.keras": "569e97fd15226c393e4dbd6ffc330818db3273d7f4e39af800aeb92a0fd87edb",
+  "lgbm_flare_t1_mx_v4_0.txt": "77c5bb20524d06f30b7ba499a16997b9824afc6ae18e8f9b10dba02def5743c1",
+  "lgbm_flare_t1_x_v4_0.txt": "2dabcb8fb16730f03aeb07c38c9815f7e7344bc979b566a60b2e9aed60206537",
+  "sdo_flare_meta_v4_0.json": "c9e6003086f862378e69cbb383b570d8219703210058b455ae2682c46df41b7e"
+}

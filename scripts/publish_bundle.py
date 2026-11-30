@@ -1,7 +1,7 @@
-"""Execute the full original Keras/sklearn PRISM pipeline and publish outputs to Render.
+"""Execute the full Keras/LightGBM PRISM pipeline and publish outputs to Render.
 
 Used inside GitHub Actions (ubuntu-latest, 7 GB RAM) so Render Free stays strictly
-TensorFlow-free (<150 MB RAM) while preserving exact .keras and .pkl model fidelity.
+TensorFlow/LightGBM/sklearn-free (<150 MB RAM) while preserving exact model fidelity.
 """
 
 import base64
@@ -22,6 +22,15 @@ import api
 import run_live_pipeline
 
 BUNDLE_SNAPSHOT_PATH = BASE_DIR / "data" / "processed" / "latest-state.json"
+
+RESTORE_RAW_FILES = (
+    "live_solarwind.csv",
+    "live_kp_observed_7d.csv",
+    "live_xrs_hourly_14d.csv",
+    "live_flares_30d.csv",
+    "live_srs_30d.csv",
+    "live_protons_15d.csv",
+)
 
 
 def collect_bundle_files(base_dir: Path = BASE_DIR) -> dict[str, str]:
@@ -73,7 +82,7 @@ def publish_bundle(
 
 
 def restore_prior_state_before_run(base_dir: Path = BASE_DIR) -> bool:
-    """Downloads prior rolling solar-wind buffer from GitHub Release so Actions accumulates 7-day history."""
+    """Downloads prior rolling state buffers from GitHub Release so Actions retains multi-day history."""
     bundle_url = os.getenv("PRISM_STATE_BUNDLE_URL", "").strip()
     if not bundle_url:
         gh_repo = os.getenv("GITHUB_REPOSITORY", "").strip()
@@ -92,7 +101,7 @@ def restore_prior_state_before_run(base_dir: Path = BASE_DIR) -> bool:
             return False
 
         restored_any = False
-        for fname in ("live_solarwind.csv",):
+        for fname in RESTORE_RAW_FILES:
             b64_data = files.get(fname)
             if isinstance(b64_data, str) and b64_data:
                 raw_bytes = base64.b64decode(b64_data.encode("ascii"), validate=True)
@@ -100,7 +109,7 @@ def restore_prior_state_before_run(base_dir: Path = BASE_DIR) -> bool:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(raw_bytes)
                 restored_any = True
-                print(f"Restored prior {fname} ({len(raw_bytes)} bytes) for 7-day rolling TCN buffer.")
+                print(f"Restored prior {fname} ({len(raw_bytes)} bytes) from state bundle.")
         return restored_any
     except Exception as exc:
         print(f"Notice: Could not restore prior state bundle ({exc}); starting fresh.")

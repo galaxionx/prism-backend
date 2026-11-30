@@ -1,0 +1,25 @@
+{
+  "version": "kp_v2_1_stacked_6h",
+  "horizon_hours": 6,
+  "shared_scaler_file": "omni_scaler_v2_1.json",
+  "seq_len": 24,
+  "feature_count": 26,
+  "neural_outputs": [
+    "mean",
+    "q10",
+    "q50",
+    "q90"
+  ],
+  "flat_blend_weights": {
+    "neural": 0.675,
+    "lightgbm": 0.325
+  },
+  "regime_stacker": {
+    "w_lgb_low": 0.47489,
+    "w_lgb_high": 0.65,
+    "gate_center": 3.3,
+    "gate_slope": 1.8,
+    "skew_boost": 0.27877
+  },
+  "conformal_q_pad": 0.04084
+}

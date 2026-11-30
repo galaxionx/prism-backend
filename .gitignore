@@ -43,8 +43,9 @@ Thumbs.db
 # =====================================================
 models/*.keras
 models/*.pkl
+models/*.txt
 models/artifacts/*.joblib
-# Track active runtime models (~33 MB total, under GitHub 100 MB limit); keep 155 MB legacy sdo_flare_cnn.keras ignored
+# Track active legacy runtime models (~33 MB total) + all models/*.json manifests; keep heavy Rev 5 binaries out of Git
 !models/omni_scaler.pkl
 !models/tcn_kp_forecast_3h.keras
 !models/tcn_kp_forecast_6h.keras

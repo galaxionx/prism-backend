@@ -15,11 +15,10 @@ RUN useradd --create-home --shell /bin/bash prism
 COPY requirements-api.txt requirements-docker.txt ./
 RUN pip install --upgrade pip && pip install -r "${REQUIREMENTS_FILE}"
 
-# Copy backend code and verified metadata/models
+# Copy backend code and lightweight pure-JSON model configs/checksums
 COPY api.py config.py run_live_pipeline.py ./
 COPY pipeline ./pipeline
-COPY models/artifact_checksums.json models/omni_scaler.pkl models/sdo_flare_meta_v2_5.json ./models/
-COPY models/tcn_kp_forecast_3h.keras models/tcn_kp_forecast_6h.keras models/sdo_flare_cnn_v2.keras ./models/
+COPY models/*.json ./models/
 
 RUN mkdir -p /app/data/raw/sdo /app/data/processed && chown -R prism:prism /app
 

@@ -10,3 +10,4 @@ requests>=2.31,<3.0
 pillow>=10.0,<13.0
 pyyaml>=6.0,<7.0
 tensorflow-cpu>=2.16,<2.22
+lightgbm>=4.5,<5.0

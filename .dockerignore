@@ -15,7 +15,9 @@ data/raw/sdo/*
 data/processed/*.csv
 data/processed/*.json
 data/processed/.pipeline_complete
-models/sdo_flare_cnn.keras
+models/*.keras
+models/*.pkl
+models/*.txt
 tests
 *.log
 *.tmp

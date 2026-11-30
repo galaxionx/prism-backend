@@ -237,10 +237,10 @@ SDO_LAYERS = {
     "physics_rgb": ("latest_physics_rgb.png", "image/png"),
 }
 
-PIPELINE_TOTAL_STEPS = 10
-PIPELINE_FAST_STEPS = 4
+PIPELINE_TOTAL_STEPS = 11
+PIPELINE_FAST_STEPS = 5
 LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
-MAX_PUBLISH_FILES = 25
+MAX_PUBLISH_FILES = 40
 MAX_PUBLISH_FILE_BYTES = 5 * 1024 * 1024
 
 PROCESSED_PUBLISH_FILES = {
@@ -258,8 +258,18 @@ PROCESSED_PUBLISH_FILES = {
     "kp_storm_alerts_fused.csv",
     "solar_flare_forecast.csv",
     "solar_flare_details.json",
+    "sep_forecast.csv",
+    "sep_details.json",
 }
-RAW_PUBLISH_FILES = {"live_solarwind.csv", "live_kp_observed.csv"}
+RAW_PUBLISH_FILES = {
+    "live_solarwind.csv",
+    "live_kp_observed.csv",
+    "live_kp_observed_7d.csv",
+    "live_xrs_hourly_14d.csv",
+    "live_flares_30d.csv",
+    "live_srs_30d.csv",
+    "live_protons_15d.csv",
+}
 SDO_PUBLISH_FILES = {"latest_aia_193.jpg", "latest_hmi_mag.jpg", "latest_physics_rgb.png"}
 
 
@@ -512,8 +522,38 @@ def _csv_row_count(path: Path) -> int:
         return 0
 
 
+KP_V2_1_FILES = (
+    "omni_scaler_v2_1.json",
+    "tcn_kp_forecast_3h_v2_1.keras",
+    "lgbm_kp_forecast_3h_v2_1.txt",
+    "lgbm_kp_q10_3h_v2_1.txt",
+    "lgbm_kp_q90_3h_v2_1.txt",
+    "kp_6h_v2_1_meta.json",
+    "tcn_kp_forecast_6h_v2_1.keras",
+    "lgbm_kp_forecast_6h_v2_1.txt",
+    "lgbm_kp_q10_6h_v2_1.txt",
+    "lgbm_kp_q90_6h_v2_1.txt",
+)
+FLARE_V4_0_FILES = (
+    "sdo_flare_vision_v3.keras",
+    "tcn_flare_t1_v4_0.keras",
+    "lgbm_flare_t1_mx_v4_0.txt",
+    "lgbm_flare_t1_x_v4_0.txt",
+    "sdo_flare_meta_v4_0.json",
+)
+SEP_V1_2_FILES = (
+    "lgbm_sep_6h_v1_2.txt",
+    "lgbm_sep_24h_v1_2.txt",
+    "lgbm_sep_pk_quiet_v1_2.txt",
+    "lgbm_sep_pk_storm_v1_2.txt",
+    "sep_meta_v1_2.json",
+)
+
+
 @app.get("/api/health")
 def get_health():
+    from pipeline import model_loader
+
     complete_flag = DATA_DIR / ".pipeline_complete"
     last_complete_iso = None
     if complete_flag.exists():
@@ -528,6 +568,18 @@ def get_health():
         "sdo_meta_v2_5": (MODELS_DIR / "sdo_flare_meta_v2_5.json").exists(),
     }
 
+    models_v2_present = {
+        fname: (MODELS_DIR / fname).exists()
+        for fname in (*KP_V2_1_FILES, *FLARE_V4_0_FILES, *SEP_V1_2_FILES)
+    }
+
+    triad_models_present = {
+        "kp_v2_1": all(models_v2_present[f] for f in KP_V2_1_FILES),
+        "flare_v4_0": all(models_v2_present[f] for f in FLARE_V4_0_FILES),
+        "sep_v1_2": all(models_v2_present[f] for f in SEP_V1_2_FILES),
+        "legacy_v1": all(models_present.values()),
+    }
+
     sdo_ready = {
         layer: (SDO_DIR / fname).exists() for layer, (fname, _) in SDO_LAYERS.items()
     }
@@ -536,13 +588,22 @@ def get_health():
         sync_snapshot = dict(_sync_state)
 
     api_only = _is_api_only()
-    models_ok = all(models_present.values())
+    models_ok = all(models_present.values()) or (
+        triad_models_present["kp_v2_1"]
+        and triad_models_present["flare_v4_0"]
+        and triad_models_present["sep_v1_2"]
+    )
     healthy = (complete_flag.exists() or models_ok) if api_only else models_ok
 
     return {
         "status": "ok" if healthy else "degraded",
         "version": app.version,
         "runtime_mode": "api-only" if api_only else "full-keras",
+        "model_versions": {
+            "kp": model_loader.get_kp_model_version(),
+            "flare": model_loader.get_flare_model_version(),
+            "sep": model_loader.get_sep_model_version(),
+        },
         "sync_protected": bool(os.getenv("PRISM_SYNC_TOKEN", "").strip() or _is_production()),
         "ml_worker_configured": (
             bool(os.getenv("PRISM_GH_REPO", "").strip() and os.getenv("PRISM_GH_DISPATCH_TOKEN", "").strip())
@@ -550,10 +611,17 @@ def get_health():
             else None
         ),
         "models_present": models_present,
+        "triad_models_present": triad_models_present,
+        "models_v2_present": models_v2_present,
         "feeds": {
             "solarwind_rows": _csv_row_count(RAW_DIR / "live_solarwind.csv"),
             "omni_feature_rows": _csv_row_count(DATA_DIR / "omni_features_live.csv"),
             "kp_observed_rows": _csv_row_count(RAW_DIR / "live_kp_observed.csv"),
+            "kp_observed_7d_rows": _csv_row_count(RAW_DIR / "live_kp_observed_7d.csv"),
+            "xrs_hourly_rows": _csv_row_count(RAW_DIR / "live_xrs_hourly_14d.csv"),
+            "flares_30d_rows": _csv_row_count(RAW_DIR / "live_flares_30d.csv"),
+            "srs_30d_rows": _csv_row_count(RAW_DIR / "live_srs_30d.csv"),
+            "protons_15d_rows": _csv_row_count(RAW_DIR / "live_protons_15d.csv"),
             "sdo_layers_ready": sdo_ready,
             "pipeline_complete": complete_flag.exists(),
             "last_pipeline_complete": last_complete_iso,
@@ -573,12 +641,31 @@ def get_status():
 @app.get("/api/alerts")
 def get_alerts():
     alert_file = DATA_DIR / "kp_storm_alerts_fused.csv"
-    if not alert_file.exists():
-        return {"latest_alert": None}
-    df = pd.read_csv(alert_file)
-    if df.empty:
-        return {"latest_alert": None}
-    return {"latest_alert": _clean_records(df.tail(1))[0]}
+    latest_alert = None
+    if alert_file.exists():
+        df = pd.read_csv(alert_file)
+        if not df.empty:
+            latest_alert = _clean_records(df.tail(1))[0]
+
+    sep_summary = None
+    sep_details = DATA_DIR / "sep_details.json"
+    if sep_details.exists():
+        try:
+            sj = json.loads(sep_details.read_text(encoding="utf-8"))
+            sep_summary = {
+                "alert_level": sj.get("alert_level", "LOW"),
+                "current_s_scale": sj.get("current_s_scale", "S0"),
+                "predicted_s_scale_24h": sj.get("predicted_s_scale_24h", "S0"),
+                "s1_prob_6h": sj.get("s1_prob_6h", 0.0),
+                "s1_prob_24h": sj.get("s1_prob_24h", 0.0),
+            }
+        except Exception:
+            sep_summary = None
+
+    payload: dict[str, Any] = {"latest_alert": latest_alert}
+    if sep_summary is not None:
+        payload["sep_alert"] = sep_summary
+    return payload
 
 
 @app.get("/api/telemetry")
@@ -610,24 +697,47 @@ def get_history():
 
 @app.get("/api/forecast")
 def get_forecast():
-    def get_kp(file_name: str) -> float:
+    def read_kp_meta(file_name: str) -> tuple[float, dict[str, Any]]:
         path = DATA_DIR / file_name
         if not path.exists():
-            return 0.0
+            return 0.0, {}
         df = pd.read_csv(path)
-        if not df.empty and "kp_pred" in df.columns:
-            return round(_safe_float(df["kp_pred"].iloc[-1], 0.0), 2)
-        return 0.0
+        if df.empty or "kp_pred" not in df.columns:
+            return 0.0, {}
+        row = df.iloc[-1]
+        val = round(_safe_float(row.get("kp_pred"), 0.0), 2)
+        extra: dict[str, Any] = {}
+        if "kp_q10" in df.columns and not pd.isna(row.get("kp_q10")):
+            extra["q10"] = round(_safe_float(row.get("kp_q10"), val), 2)
+        if "kp_q90" in df.columns and not pd.isna(row.get("kp_q90")):
+            extra["q90"] = round(_safe_float(row.get("kp_q90"), val), 2)
+        if "model_version" in df.columns and not pd.isna(row.get("model_version")):
+            extra["model_version"] = str(row.get("model_version"))
+        return val, extra
 
-    return {
-        "kp_3h": get_kp("kp_predictions_lead3h.csv"),
-        "kp_6h": get_kp("kp_predictions_lead6h.csv"),
+    val_3h, meta_3h = read_kp_meta("kp_predictions_lead3h.csv")
+    val_6h, meta_6h = read_kp_meta("kp_predictions_lead6h.csv")
+
+    resp: dict[str, Any] = {
+        "kp_3h": val_3h,
+        "kp_6h": val_6h,
     }
+    if "q10" in meta_3h:
+        resp["kp_3h_q10"] = meta_3h["q10"]
+        resp["kp_3h_q90"] = meta_3h["q90"]
+    if "model_version" in meta_3h:
+        resp["kp_3h_model_version"] = meta_3h["model_version"]
+    if "q10" in meta_6h:
+        resp["kp_6h_q10"] = meta_6h["q10"]
+        resp["kp_6h_q90"] = meta_6h["q90"]
+    if "model_version" in meta_6h:
+        resp["kp_6h_model_version"] = meta_6h["model_version"]
+    return resp
 
 
 @app.get("/api/kp/comparison")
 def get_kp_comparison():
-    """Returns multi-hour PRISM +3h/+6h TCN predictions alongside aligned NOAA Kp bins."""
+    """Returns multi-hour PRISM +3h/+6h Kp predictions (+ P10-P90 quantiles) alongside NOAA Kp bins."""
     def load_pred_series(filename: str) -> list[dict]:
         path = DATA_DIR / filename
         if not path.exists():
@@ -640,7 +750,12 @@ def get_kp_comparison():
         sub = sub[parsed_time.notna()].copy()
         sub["time_iso"] = parsed_time[parsed_time.notna()].astype(str)
         sub["kp_pred"] = pd.to_numeric(sub["kp_pred"], errors="coerce").round(2)
-        return _clean_records(sub[["time_iso", "kp_pred"]])
+        cols = ["time_iso", "kp_pred"]
+        for q_col in ("kp_q10", "kp_q90"):
+            if q_col in sub.columns:
+                sub[q_col] = pd.to_numeric(sub[q_col], errors="coerce").round(2)
+                cols.append(q_col)
+        return _clean_records(sub[cols])
 
     prism_3h = load_pred_series("kp_predictions_lead3h.csv")
     prism_6h = load_pred_series("kp_predictions_lead6h.csv")
@@ -714,24 +829,39 @@ def get_flare_forecast():
         return {"flare_probability": 0.0, "risk_level": "UNKNOWN"}
     row = df.iloc[-1]
     flare_prob = _safe_float(row.get("flare_probability"), 0.0)
-    return {
+    payload: dict[str, Any] = {
         "timestamp": str(row.get("timestamp", "")),
         "flare_probability": flare_prob,
         "cnn_vision_probability": _safe_float(row.get("cnn_vision_probability"), flare_prob),
         "risk_level": str(row.get("risk_level", "UNKNOWN")),
-        "high_threshold": _safe_float(row.get("high_threshold"), 0.55),
+        "high_threshold": _safe_float(row.get("high_threshold"), 0.50),
         "mx_flares_24h": _safe_int(row.get("mx_flares_24h"), 0),
         "mx_flares_72h": _safe_int(row.get("mx_flares_72h"), 0),
         "bz_p995": _safe_float(row.get("bz_p995"), 0.0),
         "pil_shear_max": _safe_float(row.get("pil_shear_max"), 0.0),
         "goes_feed_status": str(row.get("goes_feed_status", "UNKNOWN")),
-        "model_version": str(row.get("model_version", "v2.5-hybrid-calibrated")),
+        "model_version": str(row.get("model_version", "v4.0.1-goes-xrs-monotone-sdo-hybrid")),
     }
+    if "x_prob_24h" in df.columns and not pd.isna(row.get("x_prob_24h")):
+        payload["x_prob_24h"] = _safe_float(row.get("x_prob_24h"), 0.0)
+    if "flare_model_version" in df.columns and not pd.isna(row.get("flare_model_version")):
+        payload["flare_model_version"] = str(row.get("flare_model_version"))
+    if "xrs_background_class" in df.columns and not pd.isna(row.get("xrs_background_class")):
+        payload["xrs_background_class"] = str(row.get("xrs_background_class"))
+    if "xrs_hardness_ratio" in df.columns and not pd.isna(row.get("xrs_hardness_ratio")):
+        payload["xrs_hardness_ratio"] = _safe_float(row.get("xrs_hardness_ratio"), 0.0)
+    if "srs_max_mag_class" in df.columns and not pd.isna(row.get("srs_max_mag_class")):
+        payload["srs_max_mag_class"] = str(row.get("srs_max_mag_class"))
+    if "pil_core_area" in df.columns and not pd.isna(row.get("pil_core_area")):
+        payload["pil_core_area"] = _safe_float(row.get("pil_core_area"), 0.0)
+    if "pil_clean_p995" in df.columns and not pd.isna(row.get("pil_clean_p995")):
+        payload["pil_clean_p995"] = _safe_float(row.get("pil_clean_p995"), 0.0)
+    return payload
 
 
 @app.get("/api/flare/details")
 def get_flare_details():
-    """Returns rich flare physics scalars, model skill metrics, logit contributions, and GOES M/X event log."""
+    """Returns rich flare physics scalars, model skill metrics, logit contributions, and GOES flare log."""
     details_path = DATA_DIR / "solar_flare_details.json"
     if details_path.exists():
         try:
@@ -740,11 +870,18 @@ def get_flare_details():
             pass
 
     base = get_flare_forecast()
-    meta_path = MODELS_DIR / "sdo_flare_meta_v2_5.json"
     holdout = {}
-    if meta_path.exists():
+    meta_v4_path = MODELS_DIR / "sdo_flare_meta_v4_0.json"
+    meta_v25_path = MODELS_DIR / "sdo_flare_meta_v2_5.json"
+    if meta_v4_path.exists():
         try:
-            holdout = json.loads(meta_path.read_text(encoding="utf-8")).get("holdout_metrics", {})
+            m4 = json.loads(meta_v4_path.read_text(encoding="utf-8"))
+            holdout = m4.get("tier2_mx", {}).get("holdout_534_metrics", {})
+        except Exception:
+            holdout = {}
+    elif meta_v25_path.exists():
+        try:
+            holdout = json.loads(meta_v25_path.read_text(encoding="utf-8")).get("holdout_metrics", {})
         except Exception:
             holdout = {}
 
@@ -753,7 +890,8 @@ def get_flare_details():
         "holdout_metrics": holdout,
         "physics": {
             "bz_p995": base.get("bz_p995", 0.0),
-            "pil_max": base.get("pil_shear_max", 0.0),
+            "pil_core_area": base.get("pil_core_area", 0.0),
+            "pil_clean_p995": base.get("pil_clean_p995", 0.0),
         },
         "persistence": {
             "mx_cnt_24h": float(base.get("mx_flares_24h", 0)),
@@ -761,6 +899,40 @@ def get_flare_details():
         },
         "contributions": {},
         "recent_events": [],
+    }
+
+
+@app.get("/api/sep")
+def get_sep_forecast():
+    """Returns S-scale Solar Energetic Particle (>=10 MeV) nowcast, +6h/+24h S1+ risk, and 24h peak pfu."""
+    details_path = DATA_DIR / "sep_details.json"
+    if details_path.exists():
+        try:
+            return json.loads(details_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    csv_path = DATA_DIR / "sep_forecast.csv"
+    if csv_path.exists():
+        try:
+            df = pd.read_csv(csv_path)
+            if not df.empty:
+                return _clean_records(df.tail(1))[0]
+        except Exception:
+            pass
+
+    return {
+        "timestamp": "",
+        "p10_current_pfu": 0.0,
+        "current_s_scale": "S0",
+        "s1_prob_6h": 0.0,
+        "s1_prob_24h": 0.0,
+        "predicted_peak_pfu_24h": 0.25,
+        "predicted_s_scale_24h": "S0",
+        "parker_west_conn": 0.0,
+        "p10_excess_14d": 0.0,
+        "alert_level": "UNKNOWN",
+        "model_version": "sep_v1_2_unified_zero_keras",
     }
 
 

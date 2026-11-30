@@ -10,6 +10,7 @@ streamlit>=1.30
 altair>=5.0
 pytz
 tensorflow>=2.16
+lightgbm>=4.5,<5.0
 fastapi>=0.115
 uvicorn[standard]>=0.30
 pillow>=10.0

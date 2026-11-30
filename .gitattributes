@@ -1,0 +1,2 @@
+# Preserve exact byte-for-byte SHA-256 digests on tracked model metadata JSON files across Windows and Linux.
+models/*.json -text

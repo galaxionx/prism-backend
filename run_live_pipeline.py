@@ -20,51 +20,81 @@ STALE_FILES = [
     "data/processed/kp_storm_alerts_fused.csv",
     "data/processed/solar_flare_forecast.csv",
     "data/processed/solar_flare_details.json",
+    "data/processed/sep_forecast.csv",
+    "data/processed/sep_details.json",
 ]
 
 
 def _load_full_steps():
     from pipeline import (
-        live_ingest_noaa,
-        build_features,
-        predict_kp_tcn,
-        predict_storm_alerts,
-        alert_event_logic,
-        alert_lead_category,
         alert_escalation,
+        alert_event_logic,
         alert_fusion,
+        alert_lead_category,
+        build_features,
+        live_ingest_noaa,
         live_ingest_sdo,
+        model_loader,
         predict_flare_cnn,
+        predict_flare_v4,
+        predict_kp_tcn,
+        predict_kp_v2,
+        predict_sep_v1,
+        predict_storm_alerts,
     )
 
-    return [
+    kp_step = (
+        ("pipeline.predict_kp_tcn", predict_kp_tcn.main)
+        if model_loader.get_kp_model_version() == "v1"
+        else ("pipeline.predict_kp_v2", predict_kp_v2.main)
+    )
+    flare_step = (
+        ("pipeline.predict_flare_cnn", predict_flare_cnn.main)
+        if model_loader.get_flare_model_version() == "v2_5"
+        else ("pipeline.predict_flare_v4", predict_flare_v4.main)
+    )
+    steps = [
         ("pipeline.live_ingest_noaa", live_ingest_noaa.main),
         ("pipeline.build_features", build_features.main),
-        ("pipeline.predict_kp_tcn", predict_kp_tcn.main),
+        kp_step,
         ("pipeline.predict_storm_alerts", predict_storm_alerts.generate_alerts),
         ("pipeline.alert_event_logic", alert_event_logic.main),
         ("pipeline.alert_lead_category", alert_lead_category.main),
         ("pipeline.alert_escalation", alert_escalation.main),
         ("pipeline.alert_fusion", alert_fusion.main),
         ("pipeline.live_ingest_sdo", live_ingest_sdo.main),
-        ("pipeline.predict_flare_cnn", predict_flare_cnn.main),
+        flare_step,
     ]
+    if model_loader.get_sep_model_version() != "off":
+        steps.append(("pipeline.predict_sep_v1", predict_sep_v1.main))
+    return steps
 
 
 def _load_fast_steps():
     from pipeline import (
-        live_ingest_noaa,
         build_features,
+        live_ingest_noaa,
         live_ingest_sdo,
+        model_loader,
         predict_flare_cnn,
+        predict_flare_v4,
+        predict_sep_v1,
     )
 
-    return [
+    flare_fast_step = (
+        ("pipeline.predict_flare_cnn.refresh_goes_cache", predict_flare_cnn.refresh_goes_calibration_from_cache)
+        if model_loader.get_flare_model_version() == "v2_5"
+        else ("pipeline.predict_flare_v4.refresh_goes_cache", predict_flare_v4.refresh_goes_calibration_from_cache)
+    )
+    steps = [
         ("pipeline.live_ingest_noaa", live_ingest_noaa.main),
         ("pipeline.build_features", build_features.main),
         ("pipeline.live_ingest_sdo", live_ingest_sdo.main),
-        ("pipeline.predict_flare_cnn.refresh_goes_cache", predict_flare_cnn.refresh_goes_calibration_from_cache),
+        flare_fast_step,
     ]
+    if model_loader.get_sep_model_version() != "off":
+        steps.append(("pipeline.predict_sep_v1.refresh_fast", predict_sep_v1.refresh_sep_fast_ingest))
+    return steps
 
 
 def clear_stale_outputs(base_dir: Path = BASE_DIR):
@@ -75,19 +105,19 @@ def clear_stale_outputs(base_dir: Path = BASE_DIR):
 
 
 def run_fast_ingest(progress_callback: Optional[Callable[[int, int, str, str], None]] = None):
-    """Lightweight TensorFlow-free live ingestion & GOES calibration refresh (<150 MB RAM)."""
+    """Lightweight TensorFlow/LightGBM/sklearn-free ingest & pure-NumPy G/R/S refresh (<150 MB RAM)."""
     steps = _load_fast_steps()
     total = len(steps)
 
     for idx, (name, fn) in enumerate(steps, start=1):
-        print(f"\n▶ Running {name}")
+        print(f"\nRunning {name}")
         if progress_callback:
             progress_callback(idx, total, name, "running")
         fn()
         if progress_callback:
             progress_callback(idx, total, name, "completed")
 
-    print("\n⚡ Fast telemetry & imagery ingest complete.")
+    print("\nFast telemetry, imagery & pure-NumPy ingest complete.")
 
 
 def run_pipeline(
@@ -103,7 +133,7 @@ def run_pipeline(
     total = len(steps)
 
     for idx, (name, fn) in enumerate(steps, start=1):
-        print(f"\n▶ Running {name}")
+        print(f"\nRunning {name}")
         if progress_callback:
             progress_callback(idx, total, name, "running")
         fn()
@@ -113,7 +143,7 @@ def run_pipeline(
     done_file = BASE_DIR / "data" / "processed" / ".pipeline_complete"
     done_file.parent.mkdir(parents=True, exist_ok=True)
     done_file.write_text("ok", encoding="utf-8")
-    print("\n🌍 Live alert pipeline complete.")
+    print("\nLive triad alert pipeline complete.")
 
 
 if __name__ == "__main__":

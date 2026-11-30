@@ -182,7 +182,15 @@ class TestPhase2Endpoints(unittest.TestCase):
                 if prior_json is not None:
                     details_json.write_text(prior_json, encoding="utf-8")
 
-        self.assertEqual(len(events), 16)  # 8 offline steps x (running + completed)
+        expected_steps = len(
+            [
+                step
+                for step in run_live_pipeline._load_full_steps()
+                if step[0] not in ("pipeline.live_ingest_noaa", "pipeline.live_ingest_sdo")
+            ]
+        )
+        self.assertEqual(expected_steps, 9)
+        self.assertEqual(len(events), expected_steps * 2)  # 9 offline steps x (running + completed)
         self.assertEqual(events[0][0], 1)
         self.assertEqual(events[-1][3], "completed")
 

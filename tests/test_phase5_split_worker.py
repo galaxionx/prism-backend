@@ -72,9 +72,117 @@ class TestSplitWorkerArchitecture(unittest.TestCase):
         code = (
             "import sys; "
             "import api, run_live_pipeline; "
-            "from pipeline import live_ingest_noaa, build_features, live_ingest_sdo, predict_flare_cnn; "
+            "from pipeline import live_ingest_noaa, build_features, live_ingest_sdo, "
+            "predict_flare_cnn, predict_kp_v2, predict_flare_v4, predict_sep_v1; "
             "assert 'tensorflow' not in sys.modules, 'tensorflow imported!'; "
-            "assert 'sklearn' not in sys.modules, 'sklearn imported!'"
+            "assert 'sklearn' not in sys.modules, 'sklearn imported!'; "
+            "assert 'lightgbm' not in sys.modules, 'lightgbm imported!'"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(BASE_DIR),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+        req_lines = [
+            line.split("#", 1)[0].strip().lower()
+            for line in (BASE_DIR / "requirements-api.txt").read_text(encoding="utf-8").splitlines()
+            if line.split("#", 1)[0].strip()
+        ]
+        req_pkgs = "\n".join(req_lines)
+        for banned in ("tensorflow", "lightgbm", "scikit-learn", "sklearn", "torch", "catboost"):
+            self.assertNotIn(banned, req_pkgs, f"Heavy ML package {banned} leaked into requirements-api.txt")
+
+    def test_fast_ingest_v4_and_sep_run_without_heavy_ml_imports(self):
+        import textwrap
+
+        code = textwrap.dedent(
+            """
+            import sys
+            import tempfile
+            from pathlib import Path
+            from unittest.mock import patch
+            import pandas as pd
+            from pipeline import predict_flare_v4, predict_sep_v1
+
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                raw = d / "raw"
+                proc = d / "proc"
+                raw.mkdir()
+                proc.mkdir()
+                idx = pd.date_range("2026-11-01", periods=240, freq="1h", tz="UTC")
+                pd.DataFrame(
+                    {
+                        "time": idx,
+                        "n_min": 60,
+                        "xrsb_p10": -6.8,
+                        "xrsb_med": -6.5,
+                        "xrsb_max": -6.1,
+                        "xrsb_std": 0.08,
+                        "xrsa_med": -7.6,
+                        "xrsa_max": -7.2,
+                        "hard_med": -1.1,
+                        "hard_p90": -0.8,
+                    }
+                ).to_csv(raw / "live_xrs_hourly_14d.csv", index=False)
+                pd.DataFrame(
+                    [
+                        {
+                            "beginTime": idx[-2].isoformat(),
+                            "classType": "C2.1",
+                            "cls": "C",
+                            "mag": 2.1,
+                            "is_x": 0,
+                            "score": 1.322,
+                        }
+                    ]
+                ).to_csv(raw / "live_flares_30d.csv", index=False)
+                pd.DataFrame(
+                    [
+                        {
+                            "date": idx[-1].strftime("%Y-%m-%d"),
+                            "srs_n_regions": 2,
+                            "srs_total_area": 240,
+                            "srs_max_area": 180,
+                            "srs_total_spots": 12,
+                            "srs_max_mcintosh": 3,
+                            "srs_n_beta_gamma": 1,
+                            "srs_n_delta": 0,
+                            "srs_n_bgd": 0,
+                            "srs_max_mag_rank": 3,
+                            "srs_ew_area_asym": -0.25,
+                        }
+                    ]
+                ).to_csv(raw / "live_srs_30d.csv", index=False)
+                pd.DataFrame({"time": idx, "p10": 0.5, "p10_max": 0.8}).to_csv(
+                    raw / "live_protons_15d.csv", index=False
+                )
+                pd.DataFrame(
+                    {
+                        "time": idx,
+                        "flow_speed": 420.0,
+                        "bz_gse": -2.0,
+                        "by_gsm": 1.0,
+                        "bt": 6.0,
+                        "proton_density": 5.0,
+                    }
+                ).to_csv(proc / "omni_features_live.csv", index=False)
+
+                predict_flare_v4.refresh_goes_calibration_from_cache(data_dir=proc, raw_dir=raw)
+                predict_sep_v1.refresh_sep_fast_ingest(data_dir=proc, raw_dir=raw)
+
+                assert (proc / "solar_flare_forecast.csv").exists(), "solar_flare_forecast.csv missing"
+                assert (proc / "solar_flare_details.json").exists(), "solar_flare_details.json missing"
+                assert (proc / "sep_forecast.csv").exists(), "sep_forecast.csv missing"
+                assert (proc / "sep_details.json").exists(), "sep_details.json missing"
+                assert "tensorflow" not in sys.modules, "tensorflow imported!"
+                assert "lightgbm" not in sys.modules, "lightgbm imported!"
+                assert "sklearn" not in sys.modules, "sklearn imported!"
+            """
         )
         proc = subprocess.run(
             [sys.executable, "-c", code],
