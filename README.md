@@ -1,14 +1,33 @@
-# PRISM Backend — Predictive Risk & Intelligence for Space Monitoring
+<p align="center">
+  <img src="docs/images/prism-logo.png" alt="PRISM — Predictive Risk & Intelligence for Space Monitoring" width="280" />
+</p>
+
+<h1 align="center">PRISM Backend — Predictive Risk &amp; Intelligence for Space Monitoring</h1>
+
+<p align="center">
+  Operational <strong>Tri-Threat (NOAA G / R / S)</strong> Inference Engine &amp; Split-Compute FastAPI Service
+</p>
 
 > **Source-Available Proprietary Notice:** This repository is Copyright (c) 2026 Aarian Zeeshan Ahmed. All Rights Reserved. See [COPYRIGHT.md](./COPYRIGHT.md) before viewing, forking, or referencing any code, pipeline, or model artifact.
 
 PRISM Backend is the operational **Tri-Threat (NOAA G / R / S)** inference engine and FastAPI telemetry service powering the PRISM real-time space weather console ([galaxionx/prism-web](https://github.com/galaxionx/prism-web)). It ingests live NOAA SWPC L1 solar wind, geomagnetic Kp, GOES XRS/Flare/SRS/Proton streams, and NASA Solar Dynamics Observatory (SDO) imagery to serve calibrated **Kp v2.1** (`+3h` / `+6h` G-scale + conformal bounds), **Flare v4.0.1** (`24h` M+ & X-class R-scale), and **SEP v1.2** (`>=10 MeV` S-scale radiation storm) forecasts.
+
+<p align="center">
+  <img src="docs/images/cosmos-corridor.jpg" alt="PRISM Sun–L1–Earth Space Weather Forecasting Corridor" width="100%" />
+</p>
 
 ---
 
 ## System Architecture
 
 PRISM supports both full local ML execution and a split low-memory cloud topology that preserves exact Keras + LightGBM fidelity on GitHub Actions while keeping the live Render API ultra-lean (`<150 MB RAM`):
+
+<p align="center">
+  <img src="docs/images/architecture-split.png" alt="PRISM Split-Compute Production Topology — Zero-TF Render Edge API + 7 GB GitHub Actions ML Worker" width="100%" />
+</p>
+
+<details>
+<summary>Plain-text topology &amp; dataflow overview</summary>
 
 ```text
 NOAA SWPC (RTSW 1m, ACE 1h, Kp 7d, GOES XRS 7d, Flares, SRS, >=10 MeV Protons)
@@ -28,9 +47,21 @@ NOAA SWPC (RTSW 1m, ACE 1h, Kp 7d, GOES XRS 7d, Flares, SRS, >=10 MeV Protons)
           • Publishes signed bundle (26 files) atomically to POST /api/internal/publish
 ```
 
+</details>
+
+### Live Console Output (`galaxionx/prism-web`)
+
+<p align="center">
+  <img src="docs/images/dashboard-live.png" alt="PRISM Live Tri-Threat Mission Control Console" width="100%" />
+</p>
+
 ---
 
 ## Machine Learning & Alerting Pipeline
+
+<p align="center">
+  <img src="docs/images/triad-models-spec.png" alt="PRISM Tri-Threat Forecasting Suite — Kp v2.1, Flare v4.0.1, SEP v1.2" width="100%" />
+</p>
 
 ### 1. Geomagnetic Storm Engine — `Kp v2.1` (`pipeline/predict_kp_v2.py`)
 - **Models & Features:** Pairs dual quantile TCN-BiGRU networks (`tcn_kp_forecast_3h_v2_1.keras`, `tcn_kp_forecast_6h_v2_1.keras`) with 6 LightGBM mean, P10, and P90 boosters (`lgbm_kp_*_v2_1.txt`) using 24-hour × **26** causal solar-wind/Newell/diurnal/Kp-lag sequences (`models/omni_scaler_v2_1.json`) and `(N, 182)` tabular slices (`seq_to_tabular`).
