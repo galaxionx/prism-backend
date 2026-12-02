@@ -77,13 +77,7 @@ def verify_artifact_sha256(
     return True
 
 
-def _download_from_base_url(model_name: str, out_path: Path, base_url: str) -> None:
-    url = f"{base_url.rstrip('/')}/{model_name}"
-    token = (
-        os.getenv("PRISM_MODEL_TOKEN", "").strip()
-        or os.getenv("HF_TOKEN", "").strip()
-    )
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+def _stream_download(url: str, headers: dict[str, str], out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(f".{out_path.name}.tmp")
     with requests.get(url, headers=headers, stream=True, timeout=120) as resp:
@@ -95,24 +89,28 @@ def _download_from_base_url(model_name: str, out_path: Path, base_url: str) -> N
     tmp_path.replace(out_path)
 
 
+def _download_from_base_url(model_name: str, out_path: Path, base_url: str) -> None:
+    url = f"{base_url.rstrip('/')}/{model_name}"
+    token = (
+        os.getenv("PRISM_MODEL_TOKEN", "").strip()
+        or os.getenv("HF_TOKEN", "").strip()
+    )
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    _stream_download(url, headers, out_path)
+
+
 def download_model(
     model_name: str,
     out_path: Path,
     tag: str | None = None,
     repo: str | None = None,
 ):
-    """Downloads a model artifact from Private GitHub Release (or optional base URL)."""
+    """Downloads a model artifact via PRISM_MODEL_BASE_URL, GH_PAT, GITHUB_TOKEN, or public GitHub Release."""
     base_url = os.getenv("PRISM_MODEL_BASE_URL", "").strip()
     if base_url:
         _download_from_base_url(model_name, out_path, base_url)
         print(f"Model downloaded from base URL: {out_path}")
         return
-
-    token = os.getenv("GH_PAT", "").strip()
-    if not token:
-        raise RuntimeError(
-            f"GH_PAT not set and model artifact '{model_name}' missing locally at {out_path}."
-        )
 
     target_repo = (
         repo
@@ -124,39 +122,37 @@ def download_model(
         or os.getenv("PRISM_MODEL_RELEASE_TAG", "").strip()
         or "models-v2"
     )
-
-    headers = {
-        "Authorization": f"token {token}",
-        "Accept": "application/vnd.github+json",
-    }
-
-    release_url = f"https://api.github.com/repos/{target_repo}/releases/tags/{target_tag}"
-    r = requests.get(release_url, headers=headers, timeout=30)
-    r.raise_for_status()
-    release = r.json()
-
-    asset = next(
-        (a for a in release.get("assets", []) if a["name"] == model_name),
-        None,
+    token = (
+        os.getenv("GH_PAT", "").strip()
+        or os.getenv("GITHUB_TOKEN", "").strip()
     )
-    if not asset:
-        raise RuntimeError(
-            f"Model asset '{model_name}' not found in release {target_repo}@{target_tag}"
+
+    if token:
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github+json",
+        }
+        release_url = f"https://api.github.com/repos/{target_repo}/releases/tags/{target_tag}"
+        r = requests.get(release_url, headers=headers, timeout=30)
+        r.raise_for_status()
+        release = r.json()
+
+        asset = next(
+            (a for a in release.get("assets", []) if a["name"] == model_name),
+            None,
         )
+        if not asset:
+            raise RuntimeError(
+                f"Model asset '{model_name}' not found in release {target_repo}@{target_tag}"
+            )
+        headers["Accept"] = "application/octet-stream"
+        _stream_download(asset["url"], headers, out_path)
+        print(f"Model downloaded via GitHub API: {out_path}")
+        return
 
-    download_url = asset["url"]
-    headers["Accept"] = "application/octet-stream"
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp")
-    with requests.get(download_url, headers=headers, stream=True, timeout=120) as resp:
-        resp.raise_for_status()
-        with open(tmp_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
-    tmp_path.replace(out_path)
-    print(f"Model downloaded: {out_path}")
+    public_url = f"https://github.com/{target_repo}/releases/download/{target_tag}/{model_name}"
+    _stream_download(public_url, {}, out_path)
+    print(f"Model downloaded via public release URL: {out_path}")
 
 
 def ensure_artifact(

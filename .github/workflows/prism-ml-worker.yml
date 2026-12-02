@@ -40,6 +40,7 @@ jobs:
           RENDER_API_URL: ${{ secrets.RENDER_API_URL }}
           PRISM_SYNC_TOKEN: ${{ secrets.PRISM_SYNC_TOKEN }}
           GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PRISM_MODEL_RELEASE_TAG: "models-v2"
           PRISM_KP_MODEL_VERSION: "v2_1"
           PRISM_FLARE_MODEL_VERSION: "v4_0"

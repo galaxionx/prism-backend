@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -140,6 +142,68 @@ class TestKpV21(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 model_loader.verify_artifact_sha256(fake, tmp_manifest)
+
+    def test_download_fallback_chain_and_mandatory_sha256(self):
+        payload = b"valid-model-payload"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        class _FakeResp:
+            def __init__(self, json_body=None, chunks=None):
+                self._json = json_body
+                self._chunks = chunks or []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self._json
+
+            def iter_content(self, chunk_size=65536):
+                yield from self._chunks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp)
+            (mdir / "artifact_checksums.json").write_text(
+                json.dumps({"sample.txt": digest, "tampered.txt": digest}),
+                encoding="utf-8",
+            )
+
+            # 1) GITHUB_TOKEN used when GH_PAT unset
+            release_meta = _FakeResp(
+                json_body={"assets": [{"name": "sample.txt", "url": "https://api.example/asset/1"}]}
+            )
+            asset_stream = _FakeResp(chunks=[payload])
+            mock_get = MagicMock(side_effect=[release_meta, asset_stream])
+            with patch.dict(os.environ, {"GITHUB_TOKEN": "ghs_test_token"}, clear=False):
+                os.environ.pop("GH_PAT", None)
+                os.environ.pop("PRISM_MODEL_BASE_URL", None)
+                with patch.object(model_loader.requests, "get", mock_get):
+                    resolved = model_loader.ensure_artifact("sample.txt", models_dir=mdir)
+            self.assertEqual(resolved.read_bytes(), payload)
+            self.assertEqual(
+                mock_get.call_args_list[0].kwargs["headers"]["Authorization"],
+                "token ghs_test_token",
+            )
+
+            # 2) Public release download used when both GH_PAT and GITHUB_TOKEN are unset
+            pub_stream = _FakeResp(chunks=[b"corrupt-bytes"])
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GH_PAT", None)
+                os.environ.pop("GITHUB_TOKEN", None)
+                os.environ.pop("PRISM_MODEL_BASE_URL", None)
+                with patch.object(model_loader.requests, "get", return_value=pub_stream) as pub_get:
+                    with self.assertRaises(ValueError):
+                        model_loader.ensure_artifact("tampered.txt", models_dir=mdir)
+            self.assertIn(
+                "/releases/download/models-v2/tampered.txt",
+                pub_get.call_args.args[0],
+            )
 
 
 if __name__ == "__main__":
