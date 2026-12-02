@@ -30,6 +30,9 @@ RESTORE_RAW_FILES = (
     "live_flares_30d.csv",
     "live_srs_30d.csv",
     "live_protons_15d.csv",
+    "live_donki_cme_90d.json",
+    "live_donki_flr_30d.json",
+    "live_omni_30d.csv",
 )
 
 

@@ -23,6 +23,11 @@ def get_sep_model_version() -> str:
     return val if val in {"v1_2", "off"} else "v1_2"
 
 
+def get_cme_model_version() -> str:
+    val = os.getenv("PRISM_CME_MODEL_VERSION", "v1_2").strip().lower()
+    return val if val in {"v1_2", "off"} else "v1_2"
+
+
 def _load_expected_checksum(
     artifact_name: str,
     models_dir: Path,
@@ -37,6 +42,7 @@ def _load_expected_checksum(
             "kp_v2_1_checksums.json",
             "flare_v4_0_checksums.json",
             "sep_v1_2_checksums.json",
+            "cme_v1_2_checksums.json",
         ):
             manifests.append(models_dir / fname)
 

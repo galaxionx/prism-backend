@@ -52,6 +52,7 @@ models/artifacts/*.joblib
 !models/sdo_flare_cnn_v2.keras
 
 data/raw/*.csv
+data/raw/*.json
 data/raw/sdo/*
 data/processed/*.csv
 data/processed/*.json

@@ -1,0 +1,8 @@
+{
+  "lgbm_cme_impact_v1_2.txt": "d1809b6160da580b0c26f5ed6d5248c074da1c4c90458986163b3195fdfb23c5",
+  "lgbm_cme_eta_v1_2.txt": "0857d97f5e187f7d48a96040f99dd369bcc21dd8bdf75d1fe8ba8a008ff58240",
+  "lgbm_cme_kp_v1_2.txt": "c029c2c2fd88bf40f75808f92f3b0d48f13a97bed912475eddd994a567316d2d",
+  "lgbm_cme_g1_v1_2.txt": "d495744e224dff42b6b9bf8206eeb0a5bc6f3f436d075461f09af8014188e4d4",
+  "lgbm_cme_g2_v1_2.txt": "58d4dfb96999b0e9e7c1bc8e990fdc5d26f456d5fa08ef05195705a8f948fa2d",
+  "cme_meta_v1_2.json": "cbc1170716089917539bda273eba69d6fde5783f09ad84bbc8ca72f261ab0c4e"
+}

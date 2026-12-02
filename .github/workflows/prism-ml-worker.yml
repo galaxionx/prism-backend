@@ -45,6 +45,7 @@ jobs:
           PRISM_KP_MODEL_VERSION: "v2_1"
           PRISM_FLARE_MODEL_VERSION: "v4_0"
           PRISM_SEP_MODEL_VERSION: "v1_2"
+          PRISM_CME_MODEL_VERSION: "v1_2"
           TF_ENABLE_ONEDNN_OPTS: "1"
         run: python scripts/publish_bundle.py
 

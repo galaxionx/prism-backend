@@ -237,8 +237,8 @@ SDO_LAYERS = {
     "physics_rgb": ("latest_physics_rgb.png", "image/png"),
 }
 
-PIPELINE_TOTAL_STEPS = 11
-PIPELINE_FAST_STEPS = 5
+PIPELINE_TOTAL_STEPS = 13
+PIPELINE_FAST_STEPS = 6
 LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 MAX_PUBLISH_FILES = 40
 MAX_PUBLISH_FILE_BYTES = 5 * 1024 * 1024
@@ -260,6 +260,8 @@ PROCESSED_PUBLISH_FILES = {
     "solar_flare_details.json",
     "sep_forecast.csv",
     "sep_details.json",
+    "cme_forecast.csv",
+    "cme_details.json",
 }
 RAW_PUBLISH_FILES = {
     "live_solarwind.csv",
@@ -269,6 +271,9 @@ RAW_PUBLISH_FILES = {
     "live_flares_30d.csv",
     "live_srs_30d.csv",
     "live_protons_15d.csv",
+    "live_donki_cme_90d.json",
+    "live_donki_flr_30d.json",
+    "live_omni_30d.csv",
 }
 SDO_PUBLISH_FILES = {"latest_aia_193.jpg", "latest_hmi_mag.jpg", "latest_physics_rgb.png"}
 
@@ -548,6 +553,14 @@ SEP_V1_2_FILES = (
     "lgbm_sep_pk_storm_v1_2.txt",
     "sep_meta_v1_2.json",
 )
+CME_V1_2_FILES = (
+    "lgbm_cme_impact_v1_2.txt",
+    "lgbm_cme_eta_v1_2.txt",
+    "lgbm_cme_kp_v1_2.txt",
+    "lgbm_cme_g1_v1_2.txt",
+    "lgbm_cme_g2_v1_2.txt",
+    "cme_meta_v1_2.json",
+)
 
 
 @app.get("/api/health")
@@ -570,13 +583,14 @@ def get_health():
 
     models_v2_present = {
         fname: (MODELS_DIR / fname).exists()
-        for fname in (*KP_V2_1_FILES, *FLARE_V4_0_FILES, *SEP_V1_2_FILES)
+        for fname in (*KP_V2_1_FILES, *FLARE_V4_0_FILES, *SEP_V1_2_FILES, *CME_V1_2_FILES)
     }
 
     triad_models_present = {
         "kp_v2_1": all(models_v2_present[f] for f in KP_V2_1_FILES),
         "flare_v4_0": all(models_v2_present[f] for f in FLARE_V4_0_FILES),
         "sep_v1_2": all(models_v2_present[f] for f in SEP_V1_2_FILES),
+        "cme_v1_2": all(models_v2_present[f] for f in CME_V1_2_FILES),
         "legacy_v1": all(models_present.values()),
     }
 
@@ -592,6 +606,7 @@ def get_health():
         triad_models_present["kp_v2_1"]
         and triad_models_present["flare_v4_0"]
         and triad_models_present["sep_v1_2"]
+        and triad_models_present["cme_v1_2"]
     )
     healthy = (complete_flag.exists() or models_ok) if api_only else models_ok
 
@@ -603,6 +618,7 @@ def get_health():
             "kp": model_loader.get_kp_model_version(),
             "flare": model_loader.get_flare_model_version(),
             "sep": model_loader.get_sep_model_version(),
+            "cme": model_loader.get_cme_model_version(),
         },
         "sync_protected": bool(os.getenv("PRISM_SYNC_TOKEN", "").strip() or _is_production()),
         "ml_worker_configured": (
@@ -622,6 +638,7 @@ def get_health():
             "flares_30d_rows": _csv_row_count(RAW_DIR / "live_flares_30d.csv"),
             "srs_30d_rows": _csv_row_count(RAW_DIR / "live_srs_30d.csv"),
             "protons_15d_rows": _csv_row_count(RAW_DIR / "live_protons_15d.csv"),
+            "omni_30d_rows": _csv_row_count(RAW_DIR / "live_omni_30d.csv"),
             "sdo_layers_ready": sdo_ready,
             "pipeline_complete": complete_flag.exists(),
             "last_pipeline_complete": last_complete_iso,
@@ -933,6 +950,49 @@ def get_sep_forecast():
         "p10_excess_14d": 0.0,
         "alert_level": "UNKNOWN",
         "model_version": "sep_v1_2_unified_zero_keras",
+    }
+
+
+@app.get("/api/cme")
+def get_cme_forecast():
+    """Returns CME v1.2 ElEvo-DBM Earth-impact probability, ETA, conformal bounds, and peak Kp."""
+    details_path = DATA_DIR / "cme_details.json"
+    if details_path.exists():
+        try:
+            return json.loads(details_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    holdout: dict[str, Any] = {}
+    meta_cme_path = MODELS_DIR / "cme_meta_v1_2.json"
+    if meta_cme_path.exists():
+        try:
+            holdout = json.loads(meta_cme_path.read_text(encoding="utf-8")).get("holdout_metrics", {})
+        except Exception:
+            holdout = {}
+
+    return {
+        "timestamp": "",
+        "model_version": "cme_v1_2_elevo_dbm_hybrid",
+        "inference_mode": "unavailable",
+        "donki_feed_status": "UNKNOWN",
+        "carrington_27d_ready": False,
+        "active_cme_count_7d": 0,
+        "earth_directed_count": 0,
+        "in_transit_count": 0,
+        "max_impact_probability": 0.0,
+        "max_g1_prob_72h": 0.0,
+        "max_g2_prob_72h": 0.0,
+        "max_predicted_kp_72h": 0.0,
+        "max_predicted_g_scale": "G0",
+        "next_arrival_utc": None,
+        "next_arrival_hours": None,
+        "next_arrival_q10_utc": None,
+        "next_arrival_q90_utc": None,
+        "next_arrival_cme_id": None,
+        "alert_level": "LOW",
+        "holdout_metrics": holdout,
+        "events": [],
     }
 
 

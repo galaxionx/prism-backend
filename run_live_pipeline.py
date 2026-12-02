@@ -22,6 +22,8 @@ STALE_FILES = [
     "data/processed/solar_flare_details.json",
     "data/processed/sep_forecast.csv",
     "data/processed/sep_details.json",
+    "data/processed/cme_forecast.csv",
+    "data/processed/cme_details.json",
 ]
 
 
@@ -32,9 +34,11 @@ def _load_full_steps():
         alert_fusion,
         alert_lead_category,
         build_features,
+        fetch_donki_cme,
         live_ingest_noaa,
         live_ingest_sdo,
         model_loader,
+        predict_cme_v1,
         predict_flare_cnn,
         predict_flare_v4,
         predict_kp_tcn,
@@ -67,6 +71,9 @@ def _load_full_steps():
     ]
     if model_loader.get_sep_model_version() != "off":
         steps.append(("pipeline.predict_sep_v1", predict_sep_v1.main))
+    if model_loader.get_cme_model_version() != "off":
+        steps.append(("pipeline.fetch_donki_cme", fetch_donki_cme.main))
+        steps.append(("pipeline.predict_cme_v1", predict_cme_v1.main))
     return steps
 
 
@@ -76,6 +83,7 @@ def _load_fast_steps():
         live_ingest_noaa,
         live_ingest_sdo,
         model_loader,
+        predict_cme_v1,
         predict_flare_cnn,
         predict_flare_v4,
         predict_sep_v1,
@@ -94,6 +102,8 @@ def _load_fast_steps():
     ]
     if model_loader.get_sep_model_version() != "off":
         steps.append(("pipeline.predict_sep_v1.refresh_fast", predict_sep_v1.refresh_sep_fast_ingest))
+    if model_loader.get_cme_model_version() != "off":
+        steps.append(("pipeline.predict_cme_v1.refresh_fast", predict_cme_v1.refresh_cme_fast_ingest))
     return steps
 
 
@@ -128,7 +138,11 @@ def run_pipeline(
     steps = [
         (name, fn)
         for name, fn in _load_full_steps()
-        if not skip_ingest or name not in ("pipeline.live_ingest_noaa", "pipeline.live_ingest_sdo")
+        if not skip_ingest or name not in (
+            "pipeline.live_ingest_noaa",
+            "pipeline.live_ingest_sdo",
+            "pipeline.fetch_donki_cme",
+        )
     ]
     total = len(steps)
 
