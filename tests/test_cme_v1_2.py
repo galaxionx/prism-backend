@@ -477,6 +477,167 @@ class TestCmeV12(unittest.TestCase):
                 for raw_name in ("live_donki_cme_90d.json", "live_donki_flr_30d.json", "live_omni_30d.csv"):
                     self.assertTrue((restore_dir / "data" / "raw" / raw_name).is_file())
 
+    def test_arrival_window_lifecycle_and_calibrated_posture_gate(self):
+        meta = predict_cme_v1.load_cme_meta()
+
+        def _row(
+            cme_id: str,
+            start_iso: str,
+            *,
+            imp: float,
+            eta_hrs: float = 80.0,
+            q10_hrs: float = 64.0,
+            q90_hrs: float = 104.0,
+            kp: float = 4.2,
+            g1: float = 0.18,
+            g2: float = 0.06,
+        ) -> dict:
+            t_start = pd.Timestamp(start_iso)
+            return {
+                "cme_id": cme_id,
+                "start_time": t_start,
+                "time21_5": (t_start + pd.Timedelta(hours=6)).isoformat(),
+                "speed": 420.0,
+                "half_angle": 32.0,
+                "lat": 5.0,
+                "lon": -4.0,
+                "alpha": 6.4,
+                "hit_margin": 25.6,
+                "cme_type": "S",
+                "impact_probability": imp,
+                "has_enlil_eta": True,
+                "eta_tier1_hrs": eta_hrs + 4.0,
+                "eta_tier2_hrs": eta_hrs,
+                "eta_used_hrs": eta_hrs,
+                "eta_q10_hrs": q10_hrs,
+                "eta_q90_hrs": q90_hrs,
+                "enlil_eta_hrs": eta_hrs - 2.0,
+                "enlil_arrival_utc": (t_start + pd.Timedelta(hours=eta_hrs - 2.0)).isoformat(),
+                "enlil_kp_max": kp,
+                "enlil_is_gb": False,
+                "predicted_peak_kp": kp,
+                "peak_kp_q10": max(0.0, kp - 1.5),
+                "peak_kp_q90": min(9.0, kp + 1.8),
+                "g1_prob_e2e": g1,
+                "g2_prob_e2e": g2,
+                "in_flight_cnt": 0.0,
+                "will_overtake": False,
+                "parent_flare_class": None,
+            }
+
+        # Launch at 2026-12-17T00:00Z -> ETA=2026-12-20T08:00Z, P90=2026-12-21T08:00Z
+        base_df = pd.DataFrame(
+            [
+                _row(
+                    "2026-12-17T00:00:00-CME-001",
+                    "2026-12-17T00:00:00+00:00",
+                    imp=0.60,
+                    eta_hrs=80.0,
+                    q10_hrs=64.0,
+                    q90_hrs=104.0,
+                    kp=4.2,
+                    g1=0.18,
+                    g2=0.06,
+                )
+            ]
+        )
+
+        # 1. IN TRANSIT (now < eta_utc) — slow G0 glancing arrival stays LOW / "Glancing Window"
+        p_in, _ = predict_cme_v1.build_cme_details_payload(
+            base_df,
+            meta,
+            now_utc=pd.Timestamp("2026-12-19T20:00:00Z"),
+            inference_mode="ml-worker-blend",
+            donki_feed_status="OK",
+            carrington_27d_ready=True,
+        )
+        ev_in = p_in["events"][0]
+        self.assertEqual(ev_in["status"], "IN TRANSIT")
+        self.assertTrue(ev_in["earth_directed"])
+        self.assertTrue(ev_in["in_transit"])
+        self.assertFalse(ev_in["arrival_window_open"])
+        self.assertEqual(p_in["in_transit_count"], 1)
+        self.assertEqual(p_in["arrival_window_open_count"], 0)
+        self.assertAlmostEqual(p_in["active_max_impact_probability"], 0.60, places=4)
+        self.assertEqual(p_in["alert_level"], "LOW")
+        self.assertEqual(p_in["advisory_label"], "Glancing Window")
+        self.assertIsNotNone(p_in["next_arrival_utc"])
+
+        # 2. WINDOW OPEN (eta_utc <= now <= eta_p90_utc) — MUST remain active, NOT PASSED!
+        p_win, _ = predict_cme_v1.build_cme_details_payload(
+            base_df,
+            meta,
+            now_utc=pd.Timestamp("2026-12-20T14:00:00Z"),
+            inference_mode="ml-worker-blend",
+            donki_feed_status="OK",
+            carrington_27d_ready=True,
+        )
+        ev_win = p_win["events"][0]
+        self.assertEqual(ev_win["status"], "WINDOW OPEN")
+        self.assertTrue(ev_win["in_transit"])
+        self.assertTrue(ev_win["arrival_window_open"])
+        self.assertEqual(p_win["in_transit_count"], 1)
+        self.assertEqual(p_win["arrival_window_open_count"], 1)
+        self.assertAlmostEqual(p_win["active_max_impact_probability"], 0.60, places=4)
+        self.assertEqual(p_win["alert_level"], "LOW")
+        self.assertEqual(p_win["advisory_label"], "Glancing Window")
+        self.assertIsNotNone(p_win["next_arrival_utc"])
+
+        # 3. PASSED (now > eta_p90_utc) — clears completely from active corridor posture
+        p_done, _ = predict_cme_v1.build_cme_details_payload(
+            base_df,
+            meta,
+            now_utc=pd.Timestamp("2026-12-21T09:00:00Z"),
+            inference_mode="api-only-numpy",
+            donki_feed_status="OK",
+            carrington_27d_ready=True,
+        )
+        ev_done = p_done["events"][0]
+        self.assertEqual(ev_done["status"], "PASSED")
+        self.assertFalse(ev_done["in_transit"])
+        self.assertFalse(ev_done["arrival_window_open"])
+        self.assertEqual(p_done["earth_directed_count"], 1)
+        self.assertEqual(p_done["in_transit_count"], 0)
+        self.assertEqual(p_done["arrival_window_open_count"], 0)
+        self.assertEqual(p_done["active_max_impact_probability"], 0.0)
+        self.assertEqual(p_done["max_impact_probability"], 0.0)
+        self.assertAlmostEqual(p_done["max_impact_probability_7d"], 0.60, places=4)
+        self.assertEqual(p_done["max_predicted_kp_72h"], 0.0)
+        self.assertEqual(p_done["max_g1_prob_72h"], 0.0)
+        self.assertEqual(p_done["max_g2_prob_72h"], 0.0)
+        self.assertIsNone(p_done["next_arrival_utc"])
+        self.assertEqual(p_done["alert_level"], "LOW")
+        self.assertEqual(p_done["advisory_label"], "Corridor Clear")
+
+        # 4. True G1+ Storm Watch vs. Severe Impact posture calibration
+        watch_df = pd.DataFrame(
+            [_row("2026-12-19T00:00:00-CME-W", "2026-12-19T00:00:00+00:00", imp=0.55, eta_hrs=60.0, kp=5.1, g1=0.31, g2=0.12)]
+        )
+        p_watch, _ = predict_cme_v1.build_cme_details_payload(
+            watch_df,
+            meta,
+            now_utc=pd.Timestamp("2026-12-20T00:00:00Z"),
+            inference_mode="ml-worker-blend",
+            donki_feed_status="OK",
+            carrington_27d_ready=True,
+        )
+        self.assertEqual(p_watch["alert_level"], "WATCH")
+        self.assertEqual(p_watch["advisory_label"], "Storm Watch")
+
+        sev_df = pd.DataFrame(
+            [_row("2026-12-19T00:00:00-CME-S", "2026-12-19T00:00:00+00:00", imp=0.82, eta_hrs=40.0, kp=7.2, g1=0.80, g2=0.54)]
+        )
+        p_sev, _ = predict_cme_v1.build_cme_details_payload(
+            sev_df,
+            meta,
+            now_utc=pd.Timestamp("2026-12-20T00:00:00Z"),
+            inference_mode="ml-worker-blend",
+            donki_feed_status="OK",
+            carrington_27d_ready=True,
+        )
+        self.assertEqual(p_sev["alert_level"], "SEVERE")
+        self.assertEqual(p_sev["advisory_label"], "Severe Impact")
+
     @staticmethod
     def _async_val(val):
         async def _fn():

@@ -30,7 +30,7 @@ OUTPUT_CSV = DATA_DIR / "cme_forecast.csv"
 DETAILS_JSON = DATA_DIR / "cme_details.json"
 
 MODEL_VERSION = "cme_v1_2_elevo_dbm_hybrid"
-EARTH_DIRECTED_THRESHOLD = 0.25
+EARTH_DIRECTED_THRESHOLD = 0.20
 TYPE_RANK = {"S": 0.0, "C": 1.0, "O": 2.0, "R": 3.0, "ER": 4.0}
 CLS_BASE = {"A": -1.0, "B": 0.0, "C": 1.0, "M": 2.0, "X": 3.0}
 
@@ -64,6 +64,9 @@ CME_CSV_COLS = [
     "in_flight_cnt",
     "will_overtake",
     "parent_flare_class",
+    "earth_directed",
+    "in_transit",
+    "arrival_window_open",
 ]
 
 _CME_META: dict | None = None
@@ -91,19 +94,48 @@ def kp_to_g_scale(kp: float) -> str:
     return "G0"
 
 
+def classify_cme_posture(
+    active_corridor_count: int,
+    active_max_impact_probability: float,
+    max_g1_prob_72h: float,
+    max_g2_prob_72h: float,
+    max_predicted_kp_72h: float,
+) -> tuple[str, str]:
+    """Calibrated corridor posture returning `(alert_level, advisory_label)` strictly from active CMEs."""
+    if active_corridor_count <= 0:
+        return "LOW", "Corridor Clear"
+    if active_max_impact_probability >= 0.50 and (
+        max_predicted_kp_72h >= 6.0 or max_g2_prob_72h >= 0.35
+    ):
+        return "SEVERE", "Severe Impact"
+    if active_max_impact_probability >= 0.40 and (
+        max_predicted_kp_72h >= 4.5 or max_g1_prob_72h >= 0.25
+    ):
+        return "WATCH", "Storm Watch"
+    return "LOW", "Glancing Window"
+
+
 def classify_cme_alert(
     max_impact_probability: float,
     max_g1_prob_72h: float,
     max_g2_prob_72h: float,
     max_predicted_kp_72h: float,
+    *,
+    active_corridor_count: int | None = None,
 ) -> str:
-    if max_g2_prob_72h >= 0.35 or (max_impact_probability >= 0.50 and max_predicted_kp_72h >= 7.0):
-        return "SEVERE"
-    if max_g1_prob_72h >= 0.35 or (max_impact_probability >= 0.45 and max_predicted_kp_72h >= 5.0):
-        return "WARNING"
-    if max_impact_probability >= 0.30 or max_g1_prob_72h >= 0.12:
-        return "WATCH"
-    return "LOW"
+    eff_active = (
+        active_corridor_count
+        if active_corridor_count is not None
+        else (1 if max_impact_probability >= EARTH_DIRECTED_THRESHOLD else 0)
+    )
+    level, _ = classify_cme_posture(
+        eff_active,
+        max_impact_probability,
+        max_g1_prob_72h,
+        max_g2_prob_72h,
+        max_predicted_kp_72h,
+    )
+    return level
 
 
 def load_cme_meta(models_dir: Path = MODELS_DIR) -> dict:
@@ -747,14 +779,28 @@ def score_cme_events(
     return scored
 
 
-def _classify_event_status(impact_prob: float, hours_to_arrival: float) -> str:
+def _classify_event_lifecycle(
+    impact_prob: float,
+    now_ts: pd.Timestamp,
+    t_arr: pd.Timestamp,
+    t_q90: pd.Timestamp,
+) -> tuple[str, bool, bool, bool]:
+    """Returns `(status, earth_directed, in_transit, arrival_window_open)` via exact UTC bounds."""
     if impact_prob < EARTH_DIRECTED_THRESHOLD:
-        return "OFF_TARGET"
-    if hours_to_arrival <= 0.0:
-        return "ARRIVED"
-    if hours_to_arrival <= 12.0:
-        return "IMMINENT"
-    return "IN_TRANSIT"
+        return "OFF_TARGET", False, False, False
+    if now_ts < t_arr:
+        return "IN TRANSIT", True, True, False
+    if now_ts <= t_q90:
+        return "WINDOW OPEN", True, True, True
+    return "PASSED", True, False, False
+
+
+def _classify_event_status(impact_prob: float, hours_to_arrival: float) -> str:
+    """Backward-compatible wrapper when only hours_to_arrival is supplied."""
+    now_ts = pd.Timestamp("1970-01-01T00:00:00Z")
+    t_arr = now_ts + pd.Timedelta(hours=hours_to_arrival)
+    status, _, _, _ = _classify_event_lifecycle(impact_prob, now_ts, t_arr, t_arr)
+    return status
 
 
 def _iso_sec(ts: pd.Timestamp) -> str:
@@ -800,16 +846,19 @@ def build_cme_details_payload(
         for _, row in scored_df.iterrows():
             t_start = pd.Timestamp(row["start_time"]).tz_convert("UTC")
             eta_hrs = float(row["eta_used_hrs"])
-            t_arr = t_start + pd.Timedelta(hours=eta_hrs)
-            if not (t_start >= launch_7d_cut or (arr_lo <= t_arr <= arr_hi)):
-                continue
-
             eta_q10 = float(row["eta_q10_hrs"])
             eta_q90 = float(row["eta_q90_hrs"])
+            t_arr = t_start + pd.Timedelta(hours=eta_hrs)
             t_q10 = t_start + pd.Timedelta(hours=eta_q10)
             t_q90 = t_start + pd.Timedelta(hours=eta_q90)
-            hrs_to_arr = (t_arr - now_ts).total_seconds() / 3600.0
             imp_p = float(row["impact_probability"])
+            status, is_earth_dir, is_in_transit, is_win_open = _classify_event_lifecycle(
+                imp_p, now_ts, t_arr, t_q90
+            )
+            if not (t_start >= launch_7d_cut or (arr_lo <= t_arr <= arr_hi) or is_win_open):
+                continue
+
+            hrs_to_arr = (t_arr - now_ts).total_seconds() / 3600.0
             kp_pred = float(row["predicted_peak_kp"])
 
             events_out.append(
@@ -826,6 +875,9 @@ def build_cme_details_payload(
                     "cme_type": str(row["cme_type"]),
                     "is_halo": bool(float(row["half_angle"]) >= 60.0),
                     "impact_probability": round(imp_p, 4),
+                    "earth_directed": is_earth_dir,
+                    "in_transit": is_in_transit,
+                    "arrival_window_open": is_win_open,
                     "eta_mode": "tier2_enlil_consensus" if bool(row["has_enlil_eta"]) else "tier1_zero_enlil",
                     "eta_tier1_hrs": round(float(row["eta_tier1_hrs"]), 2),
                     "eta_tier2_hrs": _clean_opt_float(row.get("eta_tier2_hrs"), 2),
@@ -836,7 +888,7 @@ def build_cme_details_payload(
                     "arrival_q10_utc": _iso_sec(t_q10),
                     "arrival_q90_utc": _iso_sec(t_q90),
                     "hours_to_arrival": round(hrs_to_arr, 2),
-                    "status": _classify_event_status(imp_p, hrs_to_arr),
+                    "status": status,
                     "enlil_eta_hrs": _clean_opt_float(row.get("enlil_eta_hrs"), 2),
                     "enlil_arrival_utc": row["enlil_arrival_utc"] if pd.notna(row.get("enlil_arrival_utc")) else None,
                     "enlil_kp_max": _clean_opt_float(row.get("enlil_kp_max"), 2),
@@ -853,36 +905,36 @@ def build_cme_details_payload(
                 }
             )
 
-    # Sort operationally: upcoming/recent Earth-directed impacts soonest-first, then off-target newest-first
+    # Sort operationally: active corridor events (WINDOW OPEN / IN TRANSIT) soonest-first, then historical newest-first
     def _sort_key(ev: dict[str, Any]) -> tuple[int, float]:
-        is_ed = ev["impact_probability"] >= EARTH_DIRECTED_THRESHOLD
-        if is_ed and ev["hours_to_arrival"] > -12.0:
+        if ev["status"] in {"IN TRANSIT", "WINDOW OPEN"}:
             return (0, ev["hours_to_arrival"])
         start_ts = pd.Timestamp(ev["start_time"]).timestamp()
         return (1, -start_ts)
 
     events_out.sort(key=_sort_key)
 
-    earth_directed = [e for e in events_out if e["impact_probability"] >= EARTH_DIRECTED_THRESHOLD]
-    in_transit = [e for e in earth_directed if 0.0 < e["hours_to_arrival"] <= 144.0]
-    win_72h = [e for e in events_out if -6.0 <= e["hours_to_arrival"] <= 72.0]
-    active_upcoming = [e for e in events_out if e["hours_to_arrival"] >= -6.0] or events_out
+    earth_directed = [e for e in events_out if e["earth_directed"]]
+    active_corridor = [e for e in events_out if e["status"] in {"IN TRANSIT", "WINDOW OPEN"}]
+    window_open_events = [e for e in active_corridor if e["arrival_window_open"]]
+    active_72h = [e for e in active_corridor if e["hours_to_arrival"] <= 72.0]
 
-    max_impact_prob = max((e["impact_probability"] for e in active_upcoming), default=0.0)
-    max_g1_72h = max((e["g1_prob_e2e"] for e in win_72h), default=0.0)
-    max_g2_72h = max((e["g2_prob_e2e"] for e in win_72h), default=0.0)
-
-    ed_72h = [e for e in win_72h if e["impact_probability"] >= EARTH_DIRECTED_THRESHOLD]
-    max_kp_72h = max((e["predicted_peak_kp"] for e in ed_72h), default=0.0)
+    max_impact_7d = max((e["impact_probability"] for e in events_out), default=0.0)
+    active_max_impact_prob = max((e["impact_probability"] for e in active_corridor), default=0.0)
+    max_g1_72h = max((e["g1_prob_e2e"] for e in active_72h), default=0.0)
+    max_g2_72h = max((e["g2_prob_e2e"] for e in active_72h), default=0.0)
+    max_kp_72h = max((e["predicted_peak_kp"] for e in active_72h), default=0.0)
     max_g_scale = kp_to_g_scale(max_kp_72h)
 
-    upcoming_ed = sorted(
-        [e for e in earth_directed if e["hours_to_arrival"] > -2.0],
-        key=lambda e: e["hours_to_arrival"],
-    )
-    next_ev = upcoming_ed[0] if upcoming_ed else None
+    next_ev = sorted(active_corridor, key=lambda e: e["hours_to_arrival"])[0] if active_corridor else None
 
-    alert_level = classify_cme_alert(max_impact_prob, max_g1_72h, max_g2_72h, max_kp_72h)
+    alert_level, advisory_label = classify_cme_posture(
+        len(active_corridor),
+        active_max_impact_prob,
+        max_g1_72h,
+        max_g2_72h,
+        max_kp_72h,
+    )
 
     payload = {
         "timestamp": _iso_sec(now_ts),
@@ -892,8 +944,11 @@ def build_cme_details_payload(
         "carrington_27d_ready": bool(carrington_27d_ready),
         "active_cme_count_7d": active_7d,
         "earth_directed_count": len(earth_directed),
-        "in_transit_count": len(in_transit),
-        "max_impact_probability": round(max_impact_prob, 4),
+        "in_transit_count": len(active_corridor),
+        "arrival_window_open_count": len(window_open_events),
+        "active_max_impact_probability": round(active_max_impact_prob, 4),
+        "max_impact_probability": round(active_max_impact_prob, 4),
+        "max_impact_probability_7d": round(max_impact_7d, 4),
         "max_g1_prob_72h": round(max_g1_72h, 4),
         "max_g2_prob_72h": round(max_g2_72h, 4),
         "max_predicted_kp_72h": round(max_kp_72h, 2),
@@ -904,6 +959,7 @@ def build_cme_details_payload(
         "next_arrival_q90_utc": next_ev["arrival_q90_utc"] if next_ev else None,
         "next_arrival_cme_id": next_ev["cme_id"] if next_ev else None,
         "alert_level": alert_level,
+        "advisory_label": advisory_label,
         "holdout_metrics": meta.get("holdout_metrics", {}),
         "events": events_out,
     }

@@ -980,7 +980,10 @@ def get_cme_forecast():
         "active_cme_count_7d": 0,
         "earth_directed_count": 0,
         "in_transit_count": 0,
+        "arrival_window_open_count": 0,
+        "active_max_impact_probability": 0.0,
         "max_impact_probability": 0.0,
+        "max_impact_probability_7d": 0.0,
         "max_g1_prob_72h": 0.0,
         "max_g2_prob_72h": 0.0,
         "max_predicted_kp_72h": 0.0,
@@ -991,6 +994,7 @@ def get_cme_forecast():
         "next_arrival_q90_utc": None,
         "next_arrival_cme_id": None,
         "alert_level": "LOW",
+        "advisory_label": "Corridor Clear",
         "holdout_metrics": holdout,
         "events": [],
     }
