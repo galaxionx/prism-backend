@@ -8,9 +8,28 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_MODELS_DIR = BASE_DIR / "models"
 
 
+KP_V3_2_RELEASE_ASSETS = (
+    "tcn_kp_v3_2_1h.keras",
+    "lgbm_kp_v3_2_mean_1h.txt",
+    "lgbm_kp_v3_2_q10_1h.txt",
+    "lgbm_kp_v3_2_q90_1h.txt",
+    "lgbm_kp_v3_2_g1_1h.txt",
+    "tcn_kp_v3_2_3h.keras",
+    "lgbm_kp_v3_2_mean_3h.txt",
+    "lgbm_kp_v3_2_q10_3h.txt",
+    "lgbm_kp_v3_2_q90_3h.txt",
+    "lgbm_kp_v3_2_g1_3h.txt",
+    "tcn_kp_v3_2_6h.keras",
+    "lgbm_kp_v3_2_mean_6h.txt",
+    "lgbm_kp_v3_2_q10_6h.txt",
+    "lgbm_kp_v3_2_q90_6h.txt",
+    "lgbm_kp_v3_2_g1_6h.txt",
+)
+
+
 def get_kp_model_version() -> str:
-    val = os.getenv("PRISM_KP_MODEL_VERSION", "v2_1").strip().lower()
-    return val if val in {"v2_1", "v1"} else "v2_1"
+    val = os.getenv("PRISM_KP_MODEL_VERSION", "v3_2").strip().lower()
+    return val if val in {"v3_2", "v2_1", "v1"} else "v3_2"
 
 
 def get_flare_model_version() -> str:
@@ -39,6 +58,7 @@ def _load_expected_checksum(
     else:
         for fname in (
             "artifact_checksums.json",
+            "kp_v3_2_checksums.json",
             "kp_v2_1_checksums.json",
             "flare_v4_0_checksums.json",
             "sep_v1_2_checksums.json",

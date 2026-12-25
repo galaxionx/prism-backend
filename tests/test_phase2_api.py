@@ -189,6 +189,7 @@ class TestPhase2Endpoints(unittest.TestCase):
                 if step[0]
                 not in (
                     "pipeline.live_ingest_noaa",
+                    "pipeline.fetch_gfz_hp60",
                     "pipeline.live_ingest_sdo",
                     "pipeline.fetch_donki_cme",
                 )

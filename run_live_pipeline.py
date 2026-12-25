@@ -7,8 +7,10 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 STALE_FILES = [
+    "data/processed/kp_predictions_lead1h.csv",
     "data/processed/kp_predictions_lead3h.csv",
     "data/processed/kp_predictions_lead6h.csv",
+    "data/processed/kp_v3_2_summary.json",
     "data/processed/kp_storm_alerts_3h.csv",
     "data/processed/kp_storm_alerts_6h.csv",
     "data/processed/kp_storm_events_3h.csv",
@@ -35,6 +37,7 @@ def _load_full_steps():
         alert_lead_category,
         build_features,
         fetch_donki_cme,
+        fetch_gfz_hp60,
         live_ingest_noaa,
         live_ingest_sdo,
         model_loader,
@@ -43,15 +46,18 @@ def _load_full_steps():
         predict_flare_v4,
         predict_kp_tcn,
         predict_kp_v2,
+        predict_kp_v3_2,
         predict_sep_v1,
         predict_storm_alerts,
     )
 
-    kp_step = (
-        ("pipeline.predict_kp_tcn", predict_kp_tcn.main)
-        if model_loader.get_kp_model_version() == "v1"
-        else ("pipeline.predict_kp_v2", predict_kp_v2.main)
-    )
+    kp_ver = model_loader.get_kp_model_version()
+    if kp_ver == "v1":
+        kp_step = ("pipeline.predict_kp_tcn", predict_kp_tcn.main)
+    elif kp_ver == "v2_1":
+        kp_step = ("pipeline.predict_kp_v2", predict_kp_v2.main)
+    else:
+        kp_step = ("pipeline.predict_kp_v3_2", predict_kp_v3_2.main)
     flare_step = (
         ("pipeline.predict_flare_cnn", predict_flare_cnn.main)
         if model_loader.get_flare_model_version() == "v2_5"
@@ -59,6 +65,7 @@ def _load_full_steps():
     )
     steps = [
         ("pipeline.live_ingest_noaa", live_ingest_noaa.main),
+        ("pipeline.fetch_gfz_hp60", fetch_gfz_hp60.main),
         ("pipeline.build_features", build_features.main),
         kp_step,
         ("pipeline.predict_storm_alerts", predict_storm_alerts.generate_alerts),
@@ -80,12 +87,14 @@ def _load_full_steps():
 def _load_fast_steps():
     from pipeline import (
         build_features,
+        fetch_gfz_hp60,
         live_ingest_noaa,
         live_ingest_sdo,
         model_loader,
         predict_cme_v1,
         predict_flare_cnn,
         predict_flare_v4,
+        predict_kp_v3_2,
         predict_sep_v1,
     )
 
@@ -96,10 +105,13 @@ def _load_fast_steps():
     )
     steps = [
         ("pipeline.live_ingest_noaa", live_ingest_noaa.main),
+        ("pipeline.fetch_gfz_hp60", lambda: fetch_gfz_hp60.main(throttle_sec=fetch_gfz_hp60.DEFAULT_FAST_THROTTLE_SEC)),
         ("pipeline.build_features", build_features.main),
         ("pipeline.live_ingest_sdo", live_ingest_sdo.main),
         flare_fast_step,
     ]
+    if model_loader.get_kp_model_version() == "v3_2":
+        steps.append(("pipeline.predict_kp_v3_2.refresh_fast", predict_kp_v3_2.refresh_kp_fast_ingest))
     if model_loader.get_sep_model_version() != "off":
         steps.append(("pipeline.predict_sep_v1.refresh_fast", predict_sep_v1.refresh_sep_fast_ingest))
     if model_loader.get_cme_model_version() != "off":
@@ -140,6 +152,7 @@ def run_pipeline(
         for name, fn in _load_full_steps()
         if not skip_ingest or name not in (
             "pipeline.live_ingest_noaa",
+            "pipeline.fetch_gfz_hp60",
             "pipeline.live_ingest_sdo",
             "pipeline.fetch_donki_cme",
         )

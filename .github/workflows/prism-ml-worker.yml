@@ -35,14 +35,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-docker.txt
 
-      - name: Run Rev 5 Triad ML pipeline and publish to Render
+      - name: Run PRISM ML pipeline (Kp v3.2 + Flare v4.0.1 + SEP v1.2 + CME v1.2) and publish to Render
         env:
           RENDER_API_URL: ${{ secrets.RENDER_API_URL }}
           PRISM_SYNC_TOKEN: ${{ secrets.PRISM_SYNC_TOKEN }}
           GH_PAT: ${{ secrets.GH_PAT }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Release `models-v2` carries 36 assets (21 existing + 15 Kp v3.2 weights)
           PRISM_MODEL_RELEASE_TAG: "models-v2"
-          PRISM_KP_MODEL_VERSION: "v2_1"
+          PRISM_KP_MODEL_VERSION: "v3_2"
           PRISM_FLARE_MODEL_VERSION: "v4_0"
           PRISM_SEP_MODEL_VERSION: "v1_2"
           PRISM_CME_MODEL_VERSION: "v1_2"

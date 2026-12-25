@@ -237,16 +237,18 @@ SDO_LAYERS = {
     "physics_rgb": ("latest_physics_rgb.png", "image/png"),
 }
 
-PIPELINE_TOTAL_STEPS = 13
-PIPELINE_FAST_STEPS = 6
+PIPELINE_TOTAL_STEPS = 14
+PIPELINE_FAST_STEPS = 8
 LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
-MAX_PUBLISH_FILES = 40
+MAX_PUBLISH_FILES = 48
 MAX_PUBLISH_FILE_BYTES = 5 * 1024 * 1024
 
 PROCESSED_PUBLISH_FILES = {
     "omni_features_live.csv",
+    "kp_predictions_lead1h.csv",
     "kp_predictions_lead3h.csv",
     "kp_predictions_lead6h.csv",
+    "kp_v3_2_summary.json",
     "kp_storm_alerts_3h.csv",
     "kp_storm_alerts_6h.csv",
     "kp_storm_events_3h.csv",
@@ -267,6 +269,7 @@ RAW_PUBLISH_FILES = {
     "live_solarwind.csv",
     "live_kp_observed.csv",
     "live_kp_observed_7d.csv",
+    "live_hp60_60d.csv",
     "live_xrs_hourly_14d.csv",
     "live_flares_30d.csv",
     "live_srs_30d.csv",
@@ -527,6 +530,24 @@ def _csv_row_count(path: Path) -> int:
         return 0
 
 
+KP_V3_2_FILES = (
+    "kp_v3_2_meta.json",
+    "tcn_kp_v3_2_1h.keras",
+    "lgbm_kp_v3_2_mean_1h.txt",
+    "lgbm_kp_v3_2_q10_1h.txt",
+    "lgbm_kp_v3_2_q90_1h.txt",
+    "lgbm_kp_v3_2_g1_1h.txt",
+    "tcn_kp_v3_2_3h.keras",
+    "lgbm_kp_v3_2_mean_3h.txt",
+    "lgbm_kp_v3_2_q10_3h.txt",
+    "lgbm_kp_v3_2_q90_3h.txt",
+    "lgbm_kp_v3_2_g1_3h.txt",
+    "tcn_kp_v3_2_6h.keras",
+    "lgbm_kp_v3_2_mean_6h.txt",
+    "lgbm_kp_v3_2_q10_6h.txt",
+    "lgbm_kp_v3_2_q90_6h.txt",
+    "lgbm_kp_v3_2_g1_6h.txt",
+)
 KP_V2_1_FILES = (
     "omni_scaler_v2_1.json",
     "tcn_kp_forecast_3h_v2_1.keras",
@@ -583,10 +604,11 @@ def get_health():
 
     models_v2_present = {
         fname: (MODELS_DIR / fname).exists()
-        for fname in (*KP_V2_1_FILES, *FLARE_V4_0_FILES, *SEP_V1_2_FILES, *CME_V1_2_FILES)
+        for fname in (*KP_V3_2_FILES, *KP_V2_1_FILES, *FLARE_V4_0_FILES, *SEP_V1_2_FILES, *CME_V1_2_FILES)
     }
 
     triad_models_present = {
+        "kp_v3_2": all(models_v2_present[f] for f in KP_V3_2_FILES),
         "kp_v2_1": all(models_v2_present[f] for f in KP_V2_1_FILES),
         "flare_v4_0": all(models_v2_present[f] for f in FLARE_V4_0_FILES),
         "sep_v1_2": all(models_v2_present[f] for f in SEP_V1_2_FILES),
@@ -603,7 +625,7 @@ def get_health():
 
     api_only = _is_api_only()
     models_ok = all(models_present.values()) or (
-        triad_models_present["kp_v2_1"]
+        (triad_models_present["kp_v3_2"] or triad_models_present["kp_v2_1"])
         and triad_models_present["flare_v4_0"]
         and triad_models_present["sep_v1_2"]
         and triad_models_present["cme_v1_2"]
@@ -634,6 +656,7 @@ def get_health():
             "omni_feature_rows": _csv_row_count(DATA_DIR / "omni_features_live.csv"),
             "kp_observed_rows": _csv_row_count(RAW_DIR / "live_kp_observed.csv"),
             "kp_observed_7d_rows": _csv_row_count(RAW_DIR / "live_kp_observed_7d.csv"),
+            "hp60_60d_rows": _csv_row_count(RAW_DIR / "live_hp60_60d.csv"),
             "xrs_hourly_rows": _csv_row_count(RAW_DIR / "live_xrs_hourly_14d.csv"),
             "flares_30d_rows": _csv_row_count(RAW_DIR / "live_flares_30d.csv"),
             "srs_30d_rows": _csv_row_count(RAW_DIR / "live_srs_30d.csv"),
@@ -647,12 +670,46 @@ def get_health():
     }
 
 
+def _read_kp_v3_2_summary() -> dict[str, Any] | None:
+    p = DATA_DIR / "kp_v3_2_summary.json"
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _kp_to_g_scale_api(kp: float) -> str:
+    if kp >= 9.0:
+        return "G5"
+    if kp >= 8.0:
+        return "G4"
+    if kp >= 7.0:
+        return "G3"
+    if kp >= 6.0:
+        return "G2"
+    if kp >= 5.0:
+        return "G1"
+    return "G0"
+
+
 @app.get("/api/status")
 def get_status():
+    from pipeline import model_loader
+
     complete_flag = DATA_DIR / ".pipeline_complete"
-    if _is_syncing or not complete_flag.exists():
-        return {"status": "updating"}
-    return {"status": "ready"}
+    state = "updating" if (_is_syncing or not complete_flag.exists()) else "ready"
+    return {
+        "status": state,
+        "model_versions": {
+            "kp": model_loader.get_kp_model_version(),
+            "flare": model_loader.get_flare_model_version(),
+            "sep": model_loader.get_sep_model_version(),
+            "cme": model_loader.get_cme_model_version(),
+        },
+    }
 
 
 @app.get("/api/alerts")
@@ -663,6 +720,22 @@ def get_alerts():
         df = pd.read_csv(alert_file)
         if not df.empty:
             latest_alert = _clean_records(df.tail(1))[0]
+
+    kp_summary = None
+    ks = _read_kp_v3_2_summary()
+    if ks is not None:
+        kp_summary = {
+            "model_version": ks.get("model_version"),
+            "inference_mode": ks.get("inference_mode"),
+            "peak_kp_next_6h": ks.get("peak_kp_next_6h", 0.0),
+            "peak_horizon_hours": ks.get("peak_horizon_hours", 3),
+            "peak_window_hours": ks.get("peak_window_hours", 6),
+            "peak_window_label": ks.get("peak_window_label", "Next 6h"),
+            "peak_g_scale": ks.get("peak_g_scale", "G0"),
+            "max_g1_prob_6h": ks.get("max_g1_prob_6h", 0.0),
+            "max_g2_prob_6h": ks.get("max_g2_prob_6h", 0.0),
+            "max_g3_prob_6h": ks.get("max_g3_prob_6h", 0.0),
+        }
 
     sep_summary = None
     sep_details = DATA_DIR / "sep_details.json"
@@ -680,6 +753,8 @@ def get_alerts():
             sep_summary = None
 
     payload: dict[str, Any] = {"latest_alert": latest_alert}
+    if kp_summary is not None:
+        payload["kp_alert"] = kp_summary
     if sep_summary is not None:
         payload["sep_alert"] = sep_summary
     return payload
@@ -693,7 +768,22 @@ def get_telemetry():
     df = pd.read_csv(feature_file)
     if df.empty:
         return {"telemetry": None}
-    return {"telemetry": _clean_records(df.tail(1))[0]}
+    resp: dict[str, Any] = {"telemetry": _clean_records(df.tail(1))[0]}
+    hp_path = RAW_DIR / "live_hp60_60d.csv"
+    if hp_path.is_file():
+        try:
+            hd = pd.read_csv(hp_path)
+            if not hd.empty and "hp60" in hd.columns:
+                hd_v = hd.dropna(subset=["hp60"])
+                if not hd_v.empty:
+                    last_hp = hd_v.iloc[-1]
+                    resp["hp60_latest"] = {
+                        "time": str(last_hp.get("time", "")),
+                        "hp60": round(_safe_float(last_hp.get("hp60"), 0.0), 2),
+                    }
+        except Exception:
+            pass
+    return resp
 
 
 @app.get("/api/history")
@@ -714,47 +804,116 @@ def get_history():
 
 @app.get("/api/forecast")
 def get_forecast():
-    def read_kp_meta(file_name: str) -> tuple[float, dict[str, Any]]:
+    def read_kp_meta(file_name: str) -> tuple[float, dict[str, Any], bool]:
         path = DATA_DIR / file_name
         if not path.exists():
-            return 0.0, {}
+            return 0.0, {}, False
         df = pd.read_csv(path)
         if df.empty or "kp_pred" not in df.columns:
-            return 0.0, {}
+            return 0.0, {}, False
         row = df.iloc[-1]
         val = round(_safe_float(row.get("kp_pred"), 0.0), 2)
         extra: dict[str, Any] = {}
-        if "kp_q10" in df.columns and not pd.isna(row.get("kp_q10")):
-            extra["q10"] = round(_safe_float(row.get("kp_q10"), val), 2)
-        if "kp_q90" in df.columns and not pd.isna(row.get("kp_q90")):
-            extra["q90"] = round(_safe_float(row.get("kp_q90"), val), 2)
+        for col, key, digits in (
+            ("kp_q10", "q10", 2),
+            ("kp_q75", "q75", 2),
+            ("kp_q90", "q90", 2),
+            ("g1_prob", "g1_prob", 4),
+            ("g2_prob", "g2_prob", 4),
+            ("g3_prob", "g3_prob", 4),
+        ):
+            if col in df.columns and not pd.isna(row.get(col)):
+                extra[key] = round(_safe_float(row.get(col), val if key.startswith("q") else 0.0), digits)
         if "model_version" in df.columns and not pd.isna(row.get("model_version")):
             extra["model_version"] = str(row.get("model_version"))
-        return val, extra
+        if "inference_mode" in df.columns and not pd.isna(row.get("inference_mode")):
+            extra["inference_mode"] = str(row.get("inference_mode"))
+        return val, extra, True
 
-    val_3h, meta_3h = read_kp_meta("kp_predictions_lead3h.csv")
-    val_6h, meta_6h = read_kp_meta("kp_predictions_lead6h.csv")
+    val_1h, meta_1h, has_1h = read_kp_meta("kp_predictions_lead1h.csv")
+    val_3h, meta_3h, has_3h = read_kp_meta("kp_predictions_lead3h.csv")
+    val_6h, meta_6h, has_6h = read_kp_meta("kp_predictions_lead6h.csv")
 
     resp: dict[str, Any] = {
         "kp_3h": val_3h,
         "kp_6h": val_6h,
     }
-    if "q10" in meta_3h:
-        resp["kp_3h_q10"] = meta_3h["q10"]
-        resp["kp_3h_q90"] = meta_3h["q90"]
-    if "model_version" in meta_3h:
-        resp["kp_3h_model_version"] = meta_3h["model_version"]
-    if "q10" in meta_6h:
-        resp["kp_6h_q10"] = meta_6h["q10"]
-        resp["kp_6h_q90"] = meta_6h["q90"]
-    if "model_version" in meta_6h:
-        resp["kp_6h_model_version"] = meta_6h["model_version"]
+    if has_1h:
+        resp["kp_1h"] = val_1h
+        for k, out_k in (
+            ("q10", "kp_1h_q10"),
+            ("q75", "kp_1h_q75"),
+            ("q90", "kp_1h_q90"),
+            ("g1_prob", "kp_1h_g1_prob"),
+            ("g2_prob", "kp_1h_g2_prob"),
+            ("g3_prob", "kp_1h_g3_prob"),
+            ("model_version", "kp_1h_model_version"),
+        ):
+            if k in meta_1h:
+                resp[out_k] = meta_1h[k]
+
+    for meta_h, prefix in ((meta_3h, "kp_3h"), (meta_6h, "kp_6h")):
+        for k, suffix in (
+            ("q10", "q10"),
+            ("q75", "q75"),
+            ("q90", "q90"),
+            ("g1_prob", "g1_prob"),
+            ("g2_prob", "g2_prob"),
+            ("g3_prob", "g3_prob"),
+            ("model_version", "model_version"),
+        ):
+            if k in meta_h:
+                resp[f"{prefix}_{suffix}"] = meta_h[k]
+
+    ks = _read_kp_v3_2_summary()
+    if ks is not None:
+        for k in (
+            "peak_kp_next_6h",
+            "peak_horizon_hours",
+            "peak_window_hours",
+            "peak_window_label",
+            "peak_g_scale",
+            "max_g1_prob_6h",
+            "max_g2_prob_6h",
+            "max_g3_prob_6h",
+            "inference_mode",
+            "hp60_feed_status",
+            "cme_gate_active",
+            "cme_in_window_prob",
+        ):
+            if k in ks:
+                resp[k] = ks[k]
+    elif has_1h or ("g1_prob" in meta_3h) or ("g1_prob" in meta_6h):
+        cands = []
+        if has_1h:
+            cands.append((1, val_1h, meta_1h))
+        if has_3h:
+            cands.append((3, val_3h, meta_3h))
+        if has_6h:
+            cands.append((6, val_6h, meta_6h))
+        if cands:
+            bh, bkp, _ = max(cands, key=lambda item: (item[1], -item[0]))
+            g1m = max(float(c[2].get("g1_prob", 0.0)) for c in cands)
+            g2m = min(g1m, max(float(c[2].get("g2_prob", 0.0)) for c in cands))
+            g3m = min(g2m, max(float(c[2].get("g3_prob", 0.0)) for c in cands))
+            resp.update({
+                "peak_kp_next_6h": round(bkp, 2),
+                "peak_horizon_hours": bh,
+                "peak_window_hours": 6,
+                "peak_window_label": "Next 6h",
+                "peak_g_scale": _kp_to_g_scale_api(bkp),
+                "max_g1_prob_6h": round(g1m, 4),
+                "max_g2_prob_6h": round(g2m, 4),
+                "max_g3_prob_6h": round(g3m, 4),
+            })
+            if "inference_mode" in meta_3h:
+                resp["inference_mode"] = meta_3h["inference_mode"]
     return resp
 
 
 @app.get("/api/kp/comparison")
 def get_kp_comparison():
-    """Returns multi-hour PRISM +3h/+6h Kp predictions (+ P10-P90 quantiles) alongside NOAA Kp bins."""
+    """Returns multi-hour PRISM +1h/+3h/+6h Kp predictions (+ quantiles/G-probs) alongside NOAA Kp bins."""
     def load_pred_series(filename: str) -> list[dict]:
         path = DATA_DIR / filename
         if not path.exists():
@@ -768,17 +927,22 @@ def get_kp_comparison():
         sub["time_iso"] = parsed_time[parsed_time.notna()].astype(str)
         sub["kp_pred"] = pd.to_numeric(sub["kp_pred"], errors="coerce").round(2)
         cols = ["time_iso", "kp_pred"]
-        for q_col in ("kp_q10", "kp_q90"):
+        for q_col in ("kp_q10", "kp_q75", "kp_q90"):
             if q_col in sub.columns:
                 sub[q_col] = pd.to_numeric(sub[q_col], errors="coerce").round(2)
                 cols.append(q_col)
+        for p_col in ("g1_prob", "g2_prob", "g3_prob"):
+            if p_col in sub.columns:
+                sub[p_col] = pd.to_numeric(sub[p_col], errors="coerce").round(4)
+                cols.append(p_col)
         return _clean_records(sub[cols])
 
+    prism_1h = load_pred_series("kp_predictions_lead1h.csv")
     prism_3h = load_pred_series("kp_predictions_lead3h.csv")
     prism_6h = load_pred_series("kp_predictions_lead6h.csv")
 
     issue_times = pd.to_datetime(
-        [p["time_iso"] for p in (prism_3h + prism_6h) if p.get("time_iso")],
+        [p["time_iso"] for p in (prism_1h + prism_3h + prism_6h) if p.get("time_iso")],
         utc=True,
         errors="coerce",
     ).dropna()
@@ -828,12 +992,25 @@ def get_kp_comparison():
             ]
             fused_rows = _clean_records(sub[cols])
 
-    return {
+    payload: dict[str, Any] = {
         "prism_3h": prism_3h,
         "prism_6h": prism_6h,
         "noaa_kp": noaa_rows,
         "fused_alerts": fused_rows,
     }
+    if prism_1h:
+        payload["prism_1h"] = prism_1h
+    ks = _read_kp_v3_2_summary()
+    if ks is not None:
+        payload["peak_kp_next_6h"] = ks.get("peak_kp_next_6h")
+        payload["peak_horizon_hours"] = ks.get("peak_horizon_hours")
+        payload["peak_window_hours"] = ks.get("peak_window_hours", 6)
+        payload["peak_window_label"] = ks.get("peak_window_label", "Next 6h")
+        payload["peak_g_scale"] = ks.get("peak_g_scale", "G0")
+        payload["max_g1_prob_6h"] = ks.get("max_g1_prob_6h")
+        payload["max_g2_prob_6h"] = ks.get("max_g2_prob_6h")
+        payload["max_g3_prob_6h"] = ks.get("max_g3_prob_6h")
+    return payload
 
 
 @app.get("/api/flare")

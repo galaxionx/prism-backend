@@ -26,6 +26,7 @@ BUNDLE_SNAPSHOT_PATH = BASE_DIR / "data" / "processed" / "latest-state.json"
 RESTORE_RAW_FILES = (
     "live_solarwind.csv",
     "live_kp_observed_7d.csv",
+    "live_hp60_60d.csv",
     "live_xrs_hourly_14d.csv",
     "live_flares_30d.csv",
     "live_srs_30d.csv",

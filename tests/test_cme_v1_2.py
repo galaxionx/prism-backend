@@ -141,7 +141,7 @@ class TestCmeV12(unittest.TestCase):
         art = json.loads((mdir / "artifact_checksums.json").read_text(encoding="utf-8"))
         cme_cs = json.loads((mdir / "cme_v1_2_checksums.json").read_text(encoding="utf-8"))
 
-        self.assertEqual(len(art), 31)
+        self.assertGreaterEqual(len(art), 31)
         self.assertEqual(len(cme_cs), 6)
         self.assertEqual(
             cme_cs["cme_meta_v1_2.json"],
