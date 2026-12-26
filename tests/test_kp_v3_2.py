@@ -272,7 +272,10 @@ class TestKpV32(unittest.TestCase):
             raw = Path(tmp)
             cache = raw / "live_hp60_60d.csv"
             parsed.to_csv(cache, index=False)
-            with patch.object(fetch_gfz_hp60.requests, "get", side_effect=RuntimeError("GFZ timeout")):
+            with (
+                patch.object(fetch_gfz_hp60.requests, "get", side_effect=RuntimeError("GFZ timeout")),
+                patch.object(fetch_gfz_hp60, "_fetch_gfz_nowcast_ftp", side_effect=RuntimeError("FTP timeout")),
+            ):
                 res = fetch_gfz_hp60.fetch_gfz_hp60(raw_dir=raw, max_retries=1, backoff_sec=0.0)
             self.assertEqual(res["status"], "CACHED")
             self.assertEqual(res["rows"], 3)

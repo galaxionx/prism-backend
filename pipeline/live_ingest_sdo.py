@@ -1,17 +1,27 @@
 """
 Live Ingestion Pipeline: NASA Solar Dynamics Observatory (SDO)
-Fetches the latest EUV and Magnetogram imagery for CNN inference with retries and validation.
+Fetches the latest EUV and Magnetogram imagery for CNN inference using
+IPv4-pinned requests (avoiding `[Errno 101]` on IPv4-only Linux runners),
+explicit connect/read timeouts, retries with backoff, and JPEG verification.
 """
 
+from __future__ import annotations
+
 import io
-import time
 from pathlib import Path
-import requests
+import time
+from typing import Any
+
 from PIL import Image
+import requests
+
+from pipeline.http_ipv4 import DEFAULT_TIMEOUT, create_ipv4_session, get_with_ipv4_retry
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 SDO_DIR = BASE_DIR / "data" / "raw" / "sdo"
 SDO_DIR.mkdir(parents=True, exist_ok=True)
+
+USER_AGENT = "prism-space-weather-api/sdo-v4.0"
 
 ENDPOINTS = {
     "aia_193": "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_512_0193.jpg",
@@ -19,42 +29,67 @@ ENDPOINTS = {
 }
 
 
-def download_sdo_image(name: str, url: str, retries: int = 3, delay: float = 2.0) -> bool:
-    """Downloads, verifies, and atomically writes the latest SDO image."""
-    print(f"📡 Fetching live SDO {name.upper()} imagery...")
-    SDO_DIR.mkdir(parents=True, exist_ok=True)
-    latest_path = SDO_DIR / f"latest_{name}.jpg"
-    tmp_path = SDO_DIR / f"latest_{name}.jpg.tmp"
+def download_sdo_image(
+    name: str,
+    url: str,
+    retries: int = 3,
+    delay: float = 1.5,
+    *,
+    timeout: tuple[float, float] | float = DEFAULT_TIMEOUT,
+    session: requests.Session | None = None,
+    out_dir: Path | None = None,
+) -> bool:
+    """Downloads (IPv4-pinned), verifies JPEG bytes, and atomically writes the latest SDO image."""
+    print(f"Fetching live SDO {name.upper()} imagery...")
+    target_dir = Path(out_dir) if out_dir is not None else SDO_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    latest_path = target_dir / f"latest_{name}.jpg"
+    tmp_path = target_dir / f"latest_{name}.jpg.tmp"
 
-    for attempt in range(retries):
-        try:
-            r = requests.get(url, timeout=20)
-            r.raise_for_status()
+    getter = session.get if session is not None else requests.get
+    headers: dict[str, str] | None = None if session is not None else {"User-Agent": USER_AGENT}
+    attempts = max(1, int(retries))
 
-            # Verify valid JPEG image bytes before overwriting cached imagery
-            with Image.open(io.BytesIO(r.content)) as im:
-                im.verify()
+    for attempt in range(attempts):
+        resp, err = get_with_ipv4_retry(
+            url,
+            getter=getter,
+            headers=headers,
+            timeout=timeout,
+            max_retries=1,
+            backoff_sec=0.0,
+        )
+        if resp is None:
+            print(f"Attempt {attempt + 1}/{attempts} failed for SDO {name}: {err}")
+        else:
+            try:
+                # Verify valid JPEG image bytes before overwriting cached imagery
+                with Image.open(io.BytesIO(resp.content)) as im:
+                    im.verify()
 
-            tmp_path.write_bytes(r.content)
-            tmp_path.replace(latest_path)
-            print(f"✅ Successfully saved: {latest_path.name}")
-            return True
-        except (requests.exceptions.RequestException, OSError, ValueError) as e:
-            print(f"⚠️ Attempt {attempt + 1}/{retries} failed for SDO {name}: {e}")
-            if tmp_path.exists():
+                tmp_path.write_bytes(resp.content)
+                tmp_path.replace(latest_path)
+                print(f"Saved: {latest_path.name} ({len(resp.content)} bytes)")
+                return True
+            except (OSError, ValueError) as exc:
+                print(f"Attempt {attempt + 1}/{attempts} invalid JPEG for SDO {name}: {exc}")
                 tmp_path.unlink(missing_ok=True)
-            if attempt < retries - 1:
-                time.sleep(delay)
 
-    print(f"❌ Failed to fetch valid {name} from NASA SDO; retaining prior file if present.")
+        if attempt < attempts - 1 and delay > 0:
+            time.sleep(delay * (attempt + 1))
+
+    print(f"Failed to fetch valid {name} from NASA SDO; retaining prior file if present.")
     return False
 
 
-def main():
-    print("☀️ Initiating Solar Dynamics Observatory Pipeline...")
-    for name, url in ENDPOINTS.items():
-        download_sdo_image(name, url)
-    print("🚀 SDO Visual Ingestion Complete.")
+def main(out_dir: Path | None = None) -> dict[str, Any]:
+    print("Initiating Solar Dynamics Observatory Pipeline (IPv4)...")
+    results: dict[str, bool] = {}
+    with create_ipv4_session(USER_AGENT) as session:
+        for name, url in ENDPOINTS.items():
+            results[name] = download_sdo_image(name, url, session=session, out_dir=out_dir)
+    print("SDO Visual Ingestion Complete.")
+    return results
 
 
 if __name__ == "__main__":
